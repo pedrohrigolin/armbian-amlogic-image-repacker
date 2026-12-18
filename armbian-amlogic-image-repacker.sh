@@ -998,91 +998,69 @@ log_debug "Executing command: blkid -s UUID -o value ${LOOP_TGT}p2"
 NEW_UUID_ROOT=$(blkid -s UUID -o value "${LOOP_TGT}p2")
 log_debug "Variable [NEW_UUID_ROOT] = '${NEW_UUID_ROOT:-<empty>}'"
 
-if [ -z "$NEW_UUID_BOOT" ]; then
-
-    log_warn "BOOT partition UUID is empty or could not be retrieved"
-    dialog_show_warning "Could not retrieve BOOT partition UUID.\n\nThe fstab file will not include the BOOT UUID, which may cause boot issues on some devices.\n\nPlease verify the image manually after repacking."
-
-else
-    log "BOOT UUID retrieved successfully: $NEW_UUID_BOOT"
+if [ -z "$NEW_UUID_BOOT" ] || [ -z "$NEW_UUID_ROOT" ]; then
+    log_error "Could not read the partition UUIDs (BOOT='${NEW_UUID_BOOT:-<empty>}', ROOT='${NEW_UUID_ROOT:-<empty>}')"
+    dialog_throw_error "Error: cannot read the UUIDs of the new partitions.\n\nThe image would not boot, so it will be removed."
 fi
 
-if [ -z "$NEW_UUID_ROOT" ]; then
+log "BOOT UUID retrieved successfully: $NEW_UUID_BOOT"
+log "ROOT UUID retrieved successfully: $NEW_UUID_ROOT"
 
-    log_error "ROOT partition UUID is empty or could not be retrieved (CRITICAL)"
-    dialog_show_warning "CRITICAL: Could not retrieve ROOT partition UUID!\n\narmbianEnv.txt and fstab cannot be updated.\n\nTHIS WILL CAUSE BOOT FAILURE!\n\nPlease check the UUID manually and fix the configuration files."
+# armbianEnv.txt: every rootdev and rootfstype line (commented ones included) is removed and the
+# new ones are appended at the end. The pattern is anchored, so extraargs is never touched
+ROOT_ENTRY_REGEX='^[[:space:]]*#*[[:space:]]*(rootdev|rootfstype)'
+ARMBIAN_ENV_FILE="$MNT_TGT_BOOT/armbianEnv.txt"
+log_debug "Variable [ARMBIAN_ENV_FILE] = '$ARMBIAN_ENV_FILE'"
 
-else
-
-    log "ROOT UUID retrieved successfully: $NEW_UUID_ROOT"
-
-    ARMBIAN_ENV_FILE="$MNT_TGT_BOOT/armbianEnv.txt"
-    log_debug "Variable [ARMBIAN_ENV_FILE] = '$ARMBIAN_ENV_FILE'"
-
-    if [ -f "$ARMBIAN_ENV_FILE" ]; then
-        log "armbianEnv.txt found, updating with ROOT UUID"
-        log "FS Operation: BACKUP on '$ARMBIAN_ENV_FILE' - Creating backup"
-
-        cp "$ARMBIAN_ENV_FILE" "$MNT_TGT_BOOT/armbianEnv.txt.bak"
-        log "Backup created: armbianEnv.txt.bak"
-
-        log_debug "Executing command: sed -i '/^[[:space:]]*#*[[:space:]]*rootdev/d' $ARMBIAN_ENV_FILE"
-        sed -i '/^[[:space:]]*#*[[:space:]]*rootdev/d' "$ARMBIAN_ENV_FILE"
-        log_debug "Removed old rootdev entries from armbianEnv.txt"
-
-        log_debug "Executing command: echo 'rootdev=UUID=$NEW_UUID_ROOT' >> $ARMBIAN_ENV_FILE"
-        echo "rootdev=UUID=$NEW_UUID_ROOT" >>"$ARMBIAN_ENV_FILE"
-        log "Updated armbianEnv.txt with new ROOT UUID"
-
-    else
-        log_error "armbianEnv.txt not found at expected location"
-        dialog_show_warning "armbianEnv.txt not found in boot partition!\n\nThe system will not boot without this file.\n\nPlease create the file manually with:\nrootdev=UUID=$NEW_UUID_ROOT"
-
-    fi
-
+if [ ! -f "$ARMBIAN_ENV_FILE" ]; then
+    log_error "armbianEnv.txt not found at $ARMBIAN_ENV_FILE"
+    dialog_throw_error "Error: armbianEnv.txt not found in the boot partition.\n\nThe image would not boot, so it will be removed."
 fi
+
+log "armbianEnv.txt content before the change:"
+cat "$ARMBIAN_ENV_FILE" >> "$LOG_FILE"
+
+log_debug "Executing command: sed -i -E '/$ROOT_ENTRY_REGEX/d' $ARMBIAN_ENV_FILE"
+sed -i -E "/$ROOT_ENTRY_REGEX/d" "$ARMBIAN_ENV_FILE"
+dialog_assert_exit_status "Error: cannot update armbianEnv.txt."
+
+# Make sure the last line ends with a newline before appending
+if [ -s "$ARMBIAN_ENV_FILE" ] && [ -n "$(tail -c 1 "$ARMBIAN_ENV_FILE")" ]; then
+    echo >> "$ARMBIAN_ENV_FILE"
+fi
+
+cat << EOF >> "$ARMBIAN_ENV_FILE"
+rootdev=UUID=$NEW_UUID_ROOT
+rootfstype=ext4
+EOF
+dialog_assert_exit_status "Error: cannot write rootdev to armbianEnv.txt."
+
+log "armbianEnv.txt content after the change:"
+cat "$ARMBIAN_ENV_FILE" >> "$LOG_FILE"
 
 log_header "FSTAB CONFIGURATION"
 
-if [ -n "$NEW_UUID_BOOT" ] && [ -n "$NEW_UUID_ROOT" ]; then
+FSTAB_FILE="${MNT_TGT_ROOT:?}/etc/fstab"
+log_debug "Variable [FSTAB_FILE] = '$FSTAB_FILE'"
 
-    log "Both UUIDs available, updating fstab"
-
-    FSTAB_FILE="${MNT_TGT_ROOT:?}/etc/fstab"
-    log_debug "Variable [FSTAB_FILE] = '$FSTAB_FILE'"
-
-    if [ -f "$FSTAB_FILE" ]; then
-
-        log "fstab file found, creating new configuration"
-        log "FS Operation: BACKUP on '$FSTAB_FILE' - Creating backup"
-
-        cp "$FSTAB_FILE" "$FSTAB_FILE".bak
-        log "Backup created: fstab.bak"
-
-        log "Writing new fstab with updated UUIDs"
-        echo "# <file system> <mount point> <type> <options> <dump> <pass>" >"$FSTAB_FILE"
-        {
-            echo "tmpfs /tmp tmpfs defaults,nosuid 0 0"
-            echo "UUID=$NEW_UUID_ROOT / ext4 defaults,noatime,commit=600,errors=remount-ro 0 1"
-            echo "UUID=$NEW_UUID_BOOT /boot vfat defaults,noatime,umask=0077 0 2"
-        } >>"$FSTAB_FILE"
-        log "fstab updated successfully with:"
-        log_debug "  - ROOT UUID: $NEW_UUID_ROOT"
-        log_debug "  - BOOT UUID: $NEW_UUID_BOOT"
-
-    else
-        log_error "fstab file not found at $FSTAB_FILE"
-        dialog_show_warning "fstab file not found in /etc/fstab!\n\nThe system may not mount partitions correctly.\n\nPlease create a proper fstab file manually."
-
-    fi
-
-else
-
-    log_warn "One or both UUIDs missing, skipping fstab update"
-    log_debug "BOOT UUID present: $([ -n "$NEW_UUID_BOOT" ] && echo 'YES' || echo 'NO')"
-    log_debug "ROOT UUID present: $([ -n "$NEW_UUID_ROOT" ] && echo 'YES' || echo 'NO')"
-    
+if [ ! -f "$FSTAB_FILE" ]; then
+    log_error "fstab not found at $FSTAB_FILE"
+    dialog_throw_error "Error: /etc/fstab not found in the root filesystem.\n\nThe image would not mount its partitions, so it will be removed."
 fi
+
+log "fstab content before the change:"
+cat "$FSTAB_FILE" >> "$LOG_FILE"
+
+cat << EOF > "$FSTAB_FILE"
+# <file system> <mount point> <type> <options> <dump> <pass>
+tmpfs /tmp tmpfs defaults,nosuid 0 0
+UUID=$NEW_UUID_ROOT / ext4 defaults,noatime,commit=120,errors=remount-ro 0 1
+UUID=$NEW_UUID_BOOT /boot vfat defaults,noatime,umask=0077 0 2
+EOF
+dialog_assert_exit_status "Error: cannot write /etc/fstab."
+
+log "fstab content after the change:"
+cat "$FSTAB_FILE" >> "$LOG_FILE"
 
 log_header "FINAL CLEANUP AND COMPLETION"
 
