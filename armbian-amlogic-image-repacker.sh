@@ -1,220 +1,120 @@
 #!/bin/bash
 
-# ============================================================================
-# LOGGING SYSTEM - Extremely Detailed Activity Tracking
-# ============================================================================
+# ==============================================================================
+# ARMBIAN AMLOGIC IMAGE REPACKER (UNOFFICIAL)
+# @uthor: Fábio Haruo and Pedro Rigolin
+# ==============================================================================
 
-# Log file configuration
-LOG_DIR="./logs"
-LOG_FILE="$LOG_DIR/armbian-repacker_$(date +%Y%m%d_%H%M%S).log"
-LOG_LEVEL_DEBUG=0
-LOG_LEVEL_INFO=1
-LOG_LEVEL_SUCCESS=2
-LOG_LEVEL_WARNING=3
-LOG_LEVEL_ERROR=4
-CURRENT_LOG_LEVEL=$LOG_LEVEL_DEBUG  # Set to DEBUG for maximum detail
-
-# ANSI color codes for terminal output
-COLOR_RESET='\033[0m'
-COLOR_DEBUG='\033[0;36m'    # Cyan
-COLOR_INFO='\033[0;37m'     # White
-COLOR_SUCCESS='\033[0;32m'  # Green
-COLOR_WARNING='\033[0;33m'  # Yellow
-COLOR_ERROR='\033[0;31m'    # Red
-COLOR_BOLD='\033[1m'
-
-# Initialize logging system
-log_init() {
-    mkdir -p "$LOG_DIR"
-    
-    # Keep only the 10 most recent log files
-    local LOG_COUNT
-    LOG_COUNT=$(find "$LOG_DIR" -name "armbian-repacker_*.log" -type f 2>/dev/null | wc -l)
-    if [ "$LOG_COUNT" -ge 10 ]; then
-        # Remove oldest logs, keeping only 9 (so the new one makes 10)
-        find "$LOG_DIR" -name "armbian-repacker_*.log" -type f -printf '%T+ %p\n' 2>/dev/null | \
-            sort | head -n -9 | cut -d' ' -f2- | xargs -r rm -f
-    fi
-    
-    {
-        echo "================================================================================"
-        echo "  ARMBIAN AMLOGIC IMAGE REPACKER - DETAILED EXECUTION LOG"
-        echo "================================================================================"
-        echo "Session Start: $(date '+%Y-%m-%d %H:%M:%S %Z')"
-        echo "Process ID: $$"
-        echo "User: $(whoami) (UID: $EUID)"
-        echo "Hostname: $(hostname)"
-        echo "Working Directory: $(pwd)"
-        echo "Shell: $SHELL ($BASH_VERSION)"
-        echo "Operating System: $(uname -s) $(uname -r) $(uname -m)"
-        echo "CPU Cores: $(nproc)"
-        echo "Total Memory: $(free -h | awk '/^Mem:/ {print $2}')"
-        echo "Available Disk Space: $(df -h . | awk 'NR==2 {print $4}')"
-        echo "================================================================================"
-        echo ""
-    } > "$LOG_FILE"
-    
-    log_info "LOG_SYSTEM" "Logging system initialized successfully"
-    log_debug "LOG_SYSTEM" "Log file created at: $LOG_FILE"
-    log_debug "LOG_SYSTEM" "Log level set to: DEBUG (maximum verbosity)"
-}
-
-# Core logging function with timestamp and level
-log_message() {
-    local LEVEL="$1"
-    local LEVEL_NUM="$2"
-    local COMPONENT="$3"
-    local MESSAGE="$4"
-    local COLOR="$5"
-    
-    # Skip if message level is below current log level
-    if [ "$LEVEL_NUM" -lt "$CURRENT_LOG_LEVEL" ]; then
-        return
-    fi
-    
-    local TIMESTAMP
-    TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S.%3N')
-    
-    local LOG_LINE="[$TIMESTAMP] [$LEVEL] [$COMPONENT] $MESSAGE"
-    
-    # Write to log file only (silent mode for TUI)
-    if [ -f "$LOG_FILE" ]; then
-        echo "$LOG_LINE" >> "$LOG_FILE"
-    fi
-}
-
-# Level-specific logging functions
-log_debug() {
-    log_message "DEBUG  " $LOG_LEVEL_DEBUG "$1" "$2" "$COLOR_DEBUG"
-}
-
-log_info() {
-    log_message "INFO   " $LOG_LEVEL_INFO "$1" "$2" "$COLOR_INFO"
-}
-
-log_success() {
-    log_message "SUCCESS" $LOG_LEVEL_SUCCESS "$1" "$2" "$COLOR_SUCCESS"
-}
-
-log_warning() {
-    log_message "WARNING" $LOG_LEVEL_WARNING "$1" "$2" "$COLOR_WARNING"
-}
-
-log_error() {
-    log_message "ERROR  " $LOG_LEVEL_ERROR "$1" "$2" "$COLOR_ERROR"
-}
-
-# Log variable with its value
-log_var() {
-    local COMPONENT="$1"
-    local VAR_NAME="$2"
-    local VAR_VALUE="$3"
-    log_debug "$COMPONENT" "Variable [$VAR_NAME] = '$VAR_VALUE'"
-}
-
-# Log command execution
-log_cmd() {
-    local COMPONENT="$1"
-    local CMD="$2"
-    log_debug "$COMPONENT" "Executing command: $CMD"
-}
-
-# Log array contents
-log_array() {
-    local COMPONENT="$1"
-    local ARRAY_NAME="$2"
-    shift 2
-    local ARRAY=("$@")
-    
-    log_debug "$COMPONENT" "Array [$ARRAY_NAME] has ${#ARRAY[@]} elements:"
-    local i=0
-    for item in "${ARRAY[@]}"; do
-        log_debug "$COMPONENT" "  [$i] = '$item'"
-        ((i++))
-    done
-}
-
-# Log file system operation
-log_fs_op() {
-    local COMPONENT="$1"
-    local OPERATION="$2"
-    local TARGET="$3"
-    local DETAILS="$4"
-    log_info "$COMPONENT" "FS Operation: $OPERATION on '$TARGET' - $DETAILS"
-}
-
-# Log state change
-log_state() {
-    local COMPONENT="$1"
-    local STATE_NAME="$2"
-    local OLD_STATE="$3"
-    local NEW_STATE="$4"
-    log_info "$COMPONENT" "State change [$STATE_NAME]: '$OLD_STATE' -> '$NEW_STATE'"
-}
-
-# Log section separator for readability
-log_section() {
-    local SECTION_NAME="$1"
-    local SEPARATOR="--------------------------------------------------------------------------------"
-    if [ -f "$LOG_FILE" ]; then
-        echo "" >> "$LOG_FILE"
-    fi
-    log_info "MAIN" "$SEPARATOR"
-    log_info "MAIN" "BEGIN SECTION: $SECTION_NAME"
-    log_info "MAIN" "$SEPARATOR"
-}
-
-# ============================================================================
-# MAIN SCRIPT START
-# ============================================================================
-
+# ------------------------------------------------------------------------------
+# ROOT PRIVILEGE CHECK
+# This script requires root privileges to attach loop devices and mount images.
+# ------------------------------------------------------------------------------
 if [ "$EUID" -ne 0 ]; then
-    echo "Error: please run as root."
-    exit 1
+  echo "Please run as root!"
+  exit 1
 fi
 
-# Initialize logging as early as possible
-log_init
+# ------------------------------------------------------------------------------
+# COMMAND CHECK
+# Every command the repacker needs is checked by name before anything is created. Many of them live
+# in sbin directories, which are missing from the PATH of a shell started with "su" (without "-"),
+# and the repacker would only notice it in the middle of the work. Not checked: coreutils, grep,
+# sed, findutils and the other packages that are always installed on Debian and Ubuntu.
+# Packages (Debian/Ubuntu): pv, ncurses-bin, dialog, dosfstools, e2fsprogs, util-linux, fdisk,
+# parted, rsync and udev.
+# ------------------------------------------------------------------------------
+REQUIRED_COMMANDS=(awk blkid clear dialog fdisk flock losetup mkfs.ext4 mkfs.vfat mount parted partprobe pv rsync tput udevadm umount)
 
-log_section "DEPENDENCY CHECK"
+MISSING_COMMANDS=()
 
-# list of packages we rely on; use array so we can quote safely later
-DEPENDENCIES=(pv parted dialog mkfs.vfat mkfs.ext4 rsync blkid losetup)
-MISSING_PKGS=()
+for cmd in "${REQUIRED_COMMANDS[@]}"; do
 
-log_array "DEPENDENCIES" "DEPENDENCIES" "${DEPENDENCIES[@]}"
-log_info "DEPENDENCIES" "Starting dependency verification for ${#DEPENDENCIES[@]} binaries"
+    command -v "$cmd" &>/dev/null || MISSING_COMMANDS+=("$cmd")
 
-echo "Checking dependencies..."
-
-for bin in "${DEPENDENCIES[@]}"; do
-    log_debug "DEPENDENCIES" "Checking binary: $bin"
-
-    if ! command -v "$bin" >/dev/null 2>&1; then
-        log_warning "DEPENDENCIES" "Missing binary: $bin"
-        MISSING_PKGS+=("$bin")
-    else
-        log_success "DEPENDENCIES" "Binary '$bin' found: $(command -v "$bin")"
-    fi
 done
 
-log_var "DEPENDENCIES" "MISSING_COUNT" "${#MISSING_PKGS[@]}"
+if [ ${#MISSING_COMMANDS[@]} -ne 0 ]; then
 
-if [ ${#MISSING_PKGS[@]} -ne 0 ]; then
-    log_error "DEPENDENCIES" "Missing binaries: ${MISSING_PKGS[*]}"
-    echo "ERROR: Missing required binaries:"
-    printf '  - %s\n' "${MISSING_PKGS[@]}"
-    echo ""
-    echo "Please install them and try again."
+    echo "CRITICAL ERROR: command(s) not found: ${MISSING_COMMANDS[*]}"
+    echo "Install them with: apt install pv ncurses-bin dialog dosfstools e2fsprogs util-linux fdisk parted rsync udev"
+    echo "If the packages are installed, the PATH of this shell may lack /sbin and /usr/sbin."
+    echo "Run the repacker with sudo (or start the shell with 'su -') and try again."
     exit 1
+
 fi
 
-log_success "DEPENDENCIES" "All required binaries are available"
+# ------------------------------------------------------------------------------
+# SINGLE INSTANCE LOCK
+# Prevents two repackers from running at the same time (they would write the same output image).
+# Uses file descriptor 200 with flock for atomic locking.
+# ------------------------------------------------------------------------------
+LOCK_FILE="/tmp/armbian-amlogic-image-repacker.lock"
 
-log_section "THEME CONFIGURATION"
+exec 200>"$LOCK_FILE"
 
-# --- Rosé Pine (Main) Corrected Theme String ---
-# We ensure no leading/trailing spaces and standard ANSI names.
+flock -n -x 200 || {
+    echo ""
+    echo "################################################################"
+    echo " CRITICAL ERROR: THE REPACKER IS ALREADY RUNNING!"
+    echo "################################################################"
+    echo ""
+    echo "Another instance of this script is holding the lock."
+    echo "Please finish or kill the previous process before starting a new one."
+    echo ""
+    exit 1
+}
+
+# ------------------------------------------------------------------------------
+# DIRECTORIES
+# Resolved from the location of the script, not from the current directory, so the images and the
+# logs are always in the same place no matter where the repacker is started from.
+# ------------------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+ORIGINAL_IMAGES_DIR="$SCRIPT_DIR/original-images"
+REPACKED_IMAGES_DIR="$SCRIPT_DIR/repacked-images"
+
+# ------------------------------------------------------------------------------
+# SESSION VARIABLES
+# Unique session ID based on PID to allow safe concurrent debugging.
+# Work directory contains all mount points for this session.
+# ------------------------------------------------------------------------------
+SESSION_ID="armbian-amlogic-image-repacker-$$"
+WORK_DIR="/mnt/$SESSION_ID"
+
+# Mount points: the ROOT partition of the original image (its /boot is inside it) and the BOOT and
+# ROOT partitions of the repacked image
+MNT_SRC_ROOT="${WORK_DIR}/src_root"
+MNT_TGT_BOOT="${WORK_DIR}/tgt_boot"
+MNT_TGT_ROOT="${WORK_DIR}/tgt_root"
+
+# Loop devices: the repacked image and the original image. Empty until attached
+LOOP_TGT=""
+LOOP_SRC=""
+
+# Path of the output image while it is being written. It is set when the file is created and
+# cleared when the image is complete: an exit with an error while it is set means the image is
+# incomplete, and on_exit removes it so that nobody flashes it by mistake
+IMAGE_IN_PROGRESS=""
+
+BACKTITLE="Armbian Amlogic Image Repacker - UNOFFICIAL SCRIPT - by Fábio Haruo and Pedro Rigolin"
+
+
+# ------------------------------------------------------------------------------
+# RSYNC OPTIONS (single source of truth)
+# BOOT is FAT32: no symlinks (-L copies their targets), no owners and no permissions.
+# ROOT keeps everything; /boot lives on its own partition and lost+found is created by mkfs.
+# ------------------------------------------------------------------------------
+RSYNC_BOOT_OPTS=(-rtL --no-owner --no-group --no-perms)
+RSYNC_ROOT_OPTS=(-aAXH --numeric-ids --exclude='/boot/*' --exclude='/lost+found')
+
+# ------------------------------------------------------------------------------
+# DIALOG THEME (Rosé Pine)
+# Written to a temporary file by the main flow and exported as DIALOGRC, so every dialog uses it.
+# No leading or trailing spaces, only standard ANSI color names.
+# ------------------------------------------------------------------------------
+THEME=""
+
 THEME_CONTENT="use_shadow = ON
 use_colors = ON
 screen_color = (MAGENTA,BLACK,OFF)
@@ -226,544 +126,976 @@ button_inactive_color = (WHITE,BLUE,OFF)
 
 item_selected_color = (WHITE,MAGENTA,ON)"
 
-log_debug "THEME" "Creating temporary theme file"
-THEME=$(mktemp)
-log_var "THEME" "THEME_FILE_PATH" "$THEME"
+# ==============================================================================
+# FUNCTIONS
+# Defined in the order they depend on each other: a function only uses the ones above it.
+#
+#   1. Logging                      4. Exit handling
+#   2. Formatting helpers           5. Dialog helpers
+#   3. Terminal and dialog size     6. Image validation
+# ==============================================================================
 
-printf "%s\n" "$THEME_CONTENT" >"$THEME"
-log_success "THEME" "Rosé Pine theme file created successfully"
+# ==============================================================================
+# 1. LOGGING
+# ==============================================================================
 
-log_section "ENVIRONMENT SETUP"
+# ------------------------------------------------------------------------------
+# LOGGING FUNCTIONS
+# All operations are logged to a file in LOG_DIR (nothing is printed: the screen belongs to dialog).
+# log(): Appends timestamped messages to the log file (default: INFO level).
+# log_debug(): Detailed debug information for troubleshooting.
+# log_error(): Error messages with ERROR prefix.
+# log_warn(): Warning messages with WARN prefix.
+# log_var(): Dumps variable name, value, and whether it is set or empty.
+# log_header(): Creates a visual separator for major phases in the log.
+# The newest LOG_KEEP logs are kept; the name has a fixed-width timestamp, so the order of the
+# names is the order of the sessions.
+# ------------------------------------------------------------------------------
+LOG_DIR="$SCRIPT_DIR/logs"
+LOG_FILE="$LOG_DIR/armbian-repacker_$(date +%Y%m%d_%H%M%S).log"
+LOG_KEEP=10
 
-INSTALL_SESSION_ID="armbian-amlogic-image-repacker-$$"
-WORK_DIR="/mnt/$INSTALL_SESSION_ID"
+# Writes an informational message with a timestamp to LOG_FILE.
+# Arguments: $1 - message text.
+log() {
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO]  $1" >> "$LOG_FILE"
+}
 
-MNT_REPACKED_BOOT="$WORK_DIR/repacked-boot"
-MNT_REPACKED_ROOTFS="$WORK_DIR/repacked-rootfs"
-MNT_SOURCE_BOOT="$WORK_DIR/source-boot"
+# Writes a debug message with a timestamp to LOG_FILE.
+# Arguments: $1 - message text.
+log_debug() {
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] $1" >> "$LOG_FILE"
+}
 
-log_var "ENV" "INSTALL_SESSION_ID" "$INSTALL_SESSION_ID"
-log_var "ENV" "WORK_DIR" "$WORK_DIR"
-log_var "ENV" "MNT_REPACKED_BOOT" "$MNT_REPACKED_BOOT"
-log_var "ENV" "MNT_REPACKED_ROOTFS" "$MNT_REPACKED_ROOTFS"
-log_var "ENV" "MNT_SOURCE_BOOT" "$MNT_SOURCE_BOOT"
+# Writes an error message with a timestamp to LOG_FILE.
+# Arguments: $1 - message text.
+log_error() {
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] $1" >> "$LOG_FILE"
+}
 
-LOOP=""
-LOOP_ORIG=""
-LOOP_DEV=""
+# Writes a warning message with a timestamp to LOG_FILE.
+# Arguments: $1 - message text.
+log_warn() {
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [WARN]  $1" >> "$LOG_FILE"
+}
 
-log_debug "ENV" "Initialized loop device variables (empty initially)"
-log_var "ENV" "LOOP" "$LOOP"
-log_var "ENV" "LOOP_ORIG" "$LOOP_ORIG"
-log_var "ENV" "LOOP_DEV" "$LOOP_DEV"
+# Logs a variable name, value and whether it is set or empty.
+# Arguments: $1 - name of a variable available in the current shell.
+log_var() {
+    local var_name="$1"
+    local var_value="${!var_name}"
+    local var_status="SET"
+    [ -z "$var_value" ] && var_status="EMPTY"
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] VAR: $var_name = '$var_value' [$var_status]" >> "$LOG_FILE"
+}
 
-cleanup() {
-    log_section "CLEANUP"
-    log_info "CLEANUP" "Starting cleanup process"
-    
-    if mountpoint -q "$MNT_REPACKED_BOOT"; then
-        log_info "CLEANUP" "Unmounting repacked boot partition: $MNT_REPACKED_BOOT"
-        umount "$MNT_REPACKED_BOOT" 2>/dev/null && log_success "CLEANUP" "Unmounted $MNT_REPACKED_BOOT" || log_warning "CLEANUP" "Failed to unmount $MNT_REPACKED_BOOT"
+# Writes a visual separator and title for a major phase to LOG_FILE.
+# Arguments: $1 - section title.
+log_header() {
+    echo -e "\n================================================================================" >> "$LOG_FILE"
+    echo -e "   $1" >> "$LOG_FILE"
+    echo -e "================================================================================\n" >> "$LOG_FILE"
+}
+
+# Creates LOG_DIR and removes the oldest logs, so that the log of this session makes LOG_KEEP.
+# Only regular files with the name pattern of the repacker are touched.
+# Returns 1 when LOG_DIR cannot be created.
+log_rotate() {
+
+    local entry
+    local i
+    local -a logs=()
+
+    mkdir -p "$LOG_DIR" || return 1
+
+    for entry in "$LOG_DIR"/armbian-repacker_*.log; do
+
+        if [ -f "$entry" ] && [ ! -L "$entry" ]; then
+            logs+=("$entry")
+        fi
+
+    done
+
+    for (( i = 0; i < ${#logs[@]} - (LOG_KEEP - 1); i++ )); do
+
+        rm -f "${logs[i]}"
+
+    done
+
+}
+
+# ==============================================================================
+# 2. FORMATTING HELPERS
+# Pure helpers with no state: sizes, durations and text.
+# ==============================================================================
+
+# Formats seconds as "HH:MM:SS".
+# Arguments: $1 - seconds.
+format_hms() {
+
+    printf '%02d:%02d:%02d' $(( $1 / 3600 )) $(( $1 % 3600 / 60 )) $(( $1 % 60 ))
+
+}
+
+# ==============================================================================
+# 3. TERMINAL AND DIALOG SIZE
+# ==============================================================================
+
+# Dialog sizing (see dialog_size). The margin leaves room for the backtitle, the shadow of the box and
+# some padding: measured with dialog, 6 rows and 8 columns leave at least one free line above and below
+# the box and three free columns at its left. The minimum keeps the result usable on a tiny terminal.
+DIALOG_MARGIN_ROWS=6
+DIALOG_MARGIN_COLS=8
+DIALOG_MIN_ROWS=10
+DIALOG_MIN_COLS=40
+DIALOG_SIZE=()
+
+# Size of the terminal, set by get_terminal_size; the fallback is used when it cannot be measured
+TERMINAL_FALLBACK_ROWS=24
+TERMINAL_FALLBACK_COLS=80
+TERMINAL_ROWS=0
+TERMINAL_COLS=0
+TERMINAL_SIZE_WARNED=0
+
+# Measures the terminal and sets TERMINAL_ROWS and TERMINAL_COLS. stty reads the terminal of stdin, and
+# /dev/tty covers a stdin that was redirected. A size is accepted only when both numbers are positive
+# (a serial console often reports 0 0). When nothing works, the fallback size is set, the failure is
+# logged (only once per run, the size is measured again at every call) and 1 is returned.
+get_terminal_size() {
+
+    local method
+    local size
+    local rows
+    local cols
+
+    for method in stty_stdin stty_tty environment; do
+
+        case "$method" in
+            stty_stdin)     size=$(stty size 2>/dev/null) ;;
+            stty_tty)       size=$( { stty size < /dev/tty; } 2>/dev/null) ;;
+            environment)    size="${LINES:-} ${COLUMNS:-}" ;;
+        esac
+
+        read -r rows cols <<< "$size"
+
+        if [[ "$rows" =~ ^[0-9]{1,6}$ && "$cols" =~ ^[0-9]{1,6}$ ]] && [ "$((10#$rows))" -gt 0 ] && [ "$((10#$cols))" -gt 0 ]; then
+
+            TERMINAL_ROWS=$(( 10#$rows ))
+            TERMINAL_COLS=$(( 10#$cols ))
+
+            return 0
+
+        fi
+
+    done
+
+    TERMINAL_ROWS=$TERMINAL_FALLBACK_ROWS
+    TERMINAL_COLS=$TERMINAL_FALLBACK_COLS
+
+    if [ "$TERMINAL_SIZE_WARNED" -eq 0 ]; then
+
+        TERMINAL_SIZE_WARNED=1
+        log_warn "Could not measure the terminal: using ${TERMINAL_ROWS}x${TERMINAL_COLS} for the size of the dialogs."
+
     fi
-    
-    if mountpoint -q "$MNT_REPACKED_ROOTFS"; then
-        log_info "CLEANUP" "Unmounting repacked rootfs partition: $MNT_REPACKED_ROOTFS"
-        umount "$MNT_REPACKED_ROOTFS" 2>/dev/null && log_success "CLEANUP" "Unmounted $MNT_REPACKED_ROOTFS" || log_warning "CLEANUP" "Failed to unmount $MNT_REPACKED_ROOTFS"
-    fi
-    
-    if mountpoint -q "$MNT_SOURCE_BOOT"; then
-        log_info "CLEANUP" "Unmounting source boot partition: $MNT_SOURCE_BOOT"
-        umount "$MNT_SOURCE_BOOT" 2>/dev/null && log_success "CLEANUP" "Unmounted $MNT_SOURCE_BOOT" || log_warning "CLEANUP" "Failed to unmount $MNT_SOURCE_BOOT"
+
+    return 1
+
+}
+
+# Chooses the size of a dialog from the maximum the caller wants and from the size of the terminal.
+# The terminal minus a margin (DIALOG_MARGIN_ROWS and DIALOG_MARGIN_COLS) is the largest size a dialog
+# gets. Each dimension is decided on its own:
+#   - a number that fits is kept; a number that does not fit becomes the size that fits
+#   - auto, a missing or an invalid value becomes the size that fits (an invalid one is also logged)
+#   - 0 is passed as it is: dialog sizes that dimension by itself, with no margin
+# The optional third value is the height of the list of a menu, checklist or radiolist. When the height
+# had to be reduced, the list is reduced in the same proportion (never below 1 line). With auto, the list
+# is the height of the dialog minus 8, as in the build script of Armbian; a number is also kept within it
+# when the height is auto.
+# Arguments: $1 - height; $2 - width; $3 - height of the list (optional).
+# Sets DIALOG_SIZE (array): height, width and, when a third value was given, the height of the list.
+# Use it as "${DIALOG_SIZE[@]}" right after the call.
+dialog_size() {
+
+    local -a requested=("${1:-}" "${2:-}" "${3:-}")
+    local -a names=("height" "width" "list height")
+    local -a kind=()
+    local -a value=()
+    local avail_h
+    local avail_w
+    local h
+    local w
+    local l
+    local asked
+    local i
+
+    for i in 0 1 2; do
+
+        if [ -z "${requested[i]}" ] || [ "${requested[i]}" = "auto" ]; then
+
+            kind[i]="auto"
+
+        elif [[ "${requested[i]}" =~ ^[0-9]{1,6}$ ]]; then
+
+            value[i]=$(( 10#${requested[i]} ))
+            kind[i]="num"
+            [ "${value[i]}" -eq 0 ] && kind[i]="zero"
+
+        else
+
+            kind[i]="auto"
+            log_warn "dialog_size: invalid ${names[i]} '${requested[i]}': using the calculated size."
+
+        fi
+
+    done
+
+    get_terminal_size
+
+    avail_h=$(( TERMINAL_ROWS - DIALOG_MARGIN_ROWS ))
+    avail_w=$(( TERMINAL_COLS - DIALOG_MARGIN_COLS ))
+
+    [ "$avail_h" -lt "$DIALOG_MIN_ROWS" ] && avail_h=$DIALOG_MIN_ROWS
+    [ "$avail_w" -lt "$DIALOG_MIN_COLS" ] && avail_w=$DIALOG_MIN_COLS
+
+    case "${kind[0]}" in
+        zero)   h=0 ;;
+        num)    h=${value[0]}; [ "$h" -gt "$avail_h" ] && h=$avail_h ;;
+        *)      h=$avail_h ;;
+    esac
+
+    case "${kind[1]}" in
+        zero)   w=0 ;;
+        num)    w=${value[1]}; [ "$w" -gt "$avail_w" ] && w=$avail_w ;;
+        *)      w=$avail_w ;;
+    esac
+
+    DIALOG_SIZE=("$h" "$w")
+
+    if [ "$#" -ge 3 ]; then
+
+        case "${kind[2]}" in
+
+            zero)
+
+                l=0
+                ;;
+
+            num)
+
+                l=${value[2]}
+
+                if [ "${kind[0]}" = "num" ] && [ "$h" -lt "${value[0]}" ]; then
+
+                    # The height was reduced: the list follows in the same proportion
+                    l=$(( l * h / value[0] ))
+
+                elif [ "${kind[0]}" = "auto" ] && [ "$l" -gt $(( h - 8 )) ]; then
+
+                    l=$(( h - 8 ))
+
+                fi
+
+                [ "$l" -lt 1 ] && l=1
+                ;;
+
+            *)
+
+                l=0
+
+                if [ "$h" -ne 0 ]; then
+
+                    l=$(( h - 8 ))
+                    [ "$l" -lt 1 ] && l=1
+
+                fi
+                ;;
+
+        esac
+
+        DIALOG_SIZE+=("$l")
+
     fi
 
-    if [ -n "$LOOP" ]; then
-        log_info "CLEANUP" "Detaching loop device: $LOOP"
-        losetup -d "$LOOP" 2>/dev/null && log_success "CLEANUP" "Detached $LOOP" || log_warning "CLEANUP" "Failed to detach $LOOP"
+    asked="'${1:-}' '${2:-}'"
+    [ "$#" -ge 3 ] && asked+=" '$3'"
+
+    log_debug "dialog_size: terminal ${TERMINAL_ROWS}x${TERMINAL_COLS}, asked $asked, result ${DIALOG_SIZE[*]}"
+
+}
+
+# ==============================================================================
+# 4. EXIT HANDLING
+# ==============================================================================
+
+# Epoch seconds at the start of the session (set where the session header is written). on_exit
+# uses it to log the total time. Empty until then, so an exit before that logs nothing.
+SCRIPT_START=""
+
+# Set when something must be printed AFTER the screen is cleared, otherwise it would be erased
+EXIT_NOTE=""
+
+# ------------------------------------------------------------------------------
+# CLEANUP FUNCTION
+# Unmounts all partitions, detaches the loop devices and removes the work directory.
+# Called on exit (trap). Uses lazy unmount (-l) as fallback for stubborn mounts. The work directory
+# is removed with --one-file-system: a mount that is still there is never entered, so the content
+# of an image can never be deleted by this step. The loop devices are cleared after they are
+# detached, so a second call finds nothing to do.
+# ------------------------------------------------------------------------------
+cleanup_mounts() {
+
+    if [ -z "$WORK_DIR" ]; then return; fi
+
+    umount "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" 2>/dev/null
+
+    umount -l "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" 2>/dev/null
+
+    if [ -n "$LOOP_TGT" ]; then
+
+        losetup -d "$LOOP_TGT" 2>/dev/null || log_warn "Could not detach the loop device $LOOP_TGT."
+        LOOP_TGT=""
+
     fi
-    
-    if [ -n "$LOOP_ORIG" ]; then
-        log_info "CLEANUP" "Detaching original image loop device: $LOOP_ORIG"
-        losetup -d "$LOOP_ORIG" 2>/dev/null && log_success "CLEANUP" "Detached $LOOP_ORIG" || log_warning "CLEANUP" "Failed to detach $LOOP_ORIG"
-    fi
-    
-    if [ -n "$LOOP_DEV" ]; then
-        log_info "CLEANUP" "Detaching temporary loop device: $LOOP_DEV"
-        losetup -d "$LOOP_DEV" 2>/dev/null && log_success "CLEANUP" "Detached $LOOP_DEV" || log_warning "CLEANUP" "Failed to detach $LOOP_DEV"
+
+    if [ -n "$LOOP_SRC" ]; then
+
+        losetup -d "$LOOP_SRC" 2>/dev/null || log_warn "Could not detach the loop device $LOOP_SRC."
+        LOOP_SRC=""
+
     fi
 
     if [ -d "$WORK_DIR" ]; then
-        log_info "CLEANUP" "Removing work directory: $WORK_DIR"
-        rm -rf "$WORK_DIR" 2>/dev/null && log_success "CLEANUP" "Removed $WORK_DIR" || log_warning "CLEANUP" "Failed to remove $WORK_DIR"
+        rmdir "$WORK_DIR" 2>/dev/null || rm -rf --one-file-system "$WORK_DIR" 2>/dev/null
     fi
-    
-    log_success "CLEANUP" "Cleanup process completed"
+
 }
 
-trap 'cleanup; rm -f "$THEME"; log_info "TRAP" "Script terminated, trap executed"; clear' EXIT
+# Cleans up mounts and loop devices, removes the incomplete image, restores the terminal and exits
+# with the status that triggered the EXIT, INT, TERM or HUP trap.
+on_exit() {
 
-ORIGINAL_IMAGES_DIR="./original-images"
-REPACKED_IMAGES_DIR="./repacked-images"
+    local rc=$?
+    local elapsed
 
-BACKTITLE="Armbian Amlogic Image Repacker - UNOFFICIAL SCRIPT - by Fábio Haruo and Pedro Rigolin"
+    # The signals are ignored from here until the process ends: the unmount of an image that has just
+    # received the copy can take a long time to flush, and a second Ctrl+C (or a SIGTERM, or a dropped
+    # SSH session) must not kill the cleanup halfway. Ignored signals are inherited by umount and
+    # losetup, so they are not killed either
+    trap - EXIT
+    trap '' INT TERM HUP
+    tput cnorm 2>/dev/null
 
+    # Ctrl+C or SIGTERM while the image is being written: the steps below can take a while and the
+    # screen would show nothing, so the user may think the repacker froze and close the terminal
+    if { [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; } && [ -n "$IMAGE_IN_PROGRESS" ]; then
+
+        dialog_size 11 60
+
+        dialog --backtitle "$BACKTITLE" \
+            --title "Wait" \
+            --infobox "\nInterrupt received. Finishing the steps in progress...\n\nUnmounting the images and removing the incomplete one. This can take a while.\n\nDo not close the terminal." \
+            "${DIALOG_SIZE[@]}"
+
+    fi
+
+    cleanup_mounts
+
+    # An exit with an error while the output image was being written leaves a file that looks like an
+    # image and is not one
+    if [ "$rc" -ne 0 ] && [ -n "$IMAGE_IN_PROGRESS" ]; then
+
+        rm -f -- "$IMAGE_IN_PROGRESS"
+
+        log_warn "The repacking did not finish: the incomplete image $IMAGE_IN_PROGRESS was removed."
+        EXIT_NOTE="The repacking did not finish. The incomplete image was removed."
+
+    fi
+
+    if [ -n "$SCRIPT_START" ]; then
+        elapsed=$(( $(date +%s) - SCRIPT_START ))
+        log "Session ended at $(date '+%d/%m/%Y %H:%M:%S'). Total time: $(format_hms "$elapsed") (exit status $rc)."
+    fi
+
+    [ -n "$THEME" ] && rm -f "$THEME"
+
+    clear
+    echo "Repacker finished or interrupted."
+
+    [ -n "$EXIT_NOTE" ] && echo "$EXIT_NOTE"
+
+    echo "Log of this session: $LOG_FILE"
+
+    exit "$rc"
+
+}
+
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ==============================================================================
+# 5. DIALOG HELPERS
+# Messages with a fixed look. Every size goes through dialog_size.
+# Each helper has a default size (the constants below) and accepts an optional height and width
+# after the message, for a message that needs more room or less. A value that is not passed (or is
+# empty) uses the default; "auto" and the other values are handled by dialog_size.
+# ==============================================================================
+
+# Default size (height and width) of each helper
+DIALOG_ERROR_HEIGHT=12
+DIALOG_ERROR_WIDTH=60
+DIALOG_WAIT_HEIGHT=7
+DIALOG_WAIT_WIDTH=60
+DIALOG_WARNING_HEIGHT=14
+DIALOG_WARNING_WIDTH=64
+
+# Shows an error dialog and ends the repacker with status 1 (on_exit does the cleanup).
+# Arguments: $1 - message text; $2 - height (optional); $3 - width (optional).
 dialog_throw_error() {
-    ERROR_MSG="$1"
-    
-    log_error "DIALOG" "Fatal error occurred: $ERROR_MSG"
-    log_error "DIALOG" "Displaying error dialog to user"
 
-    DIALOGRC="$THEME" dialog \
-        --backtitle "$BACKTITLE" \
-        --title "Error" \
-        --ok-label "OK" \
-        --msgbox "\n$ERROR_MSG" \
-        10 60
-    
-    log_error "DIALOG" "Script terminating due to error"
+    local message="$1"
+    local height="${2:-$DIALOG_ERROR_HEIGHT}"
+    local width="${3:-$DIALOG_ERROR_WIDTH}"
+
+    log_error "Fatal error: $message"
+
+    dialog_size "$height" "$width"
+
+    dialog --backtitle "$BACKTITLE" \
+           --title "Error" \
+           --ok-label "OK" \
+           --msgbox "\n$message\n\nLog of this session: $LOG_FILE" \
+           "${DIALOG_SIZE[@]}"
+
     exit 1
 
 }
 
+# Ends the repacker with an error dialog when the previous command failed. It must be the first
+# thing that runs after that command, because it reads its exit status ($?) before anything else.
+# Arguments: $1 - message text; $2 - height (optional); $3 - width (optional).
 dialog_assert_exit_status() {
-    ERROR_MSG="$1"
-    EXIT_STATUS="$?"
-    
-    log_debug "DIALOG" "Asserting exit status: $EXIT_STATUS"
 
-    if [ "$EXIT_STATUS" -ne 0 ]; then
-        log_error "DIALOG" "Exit status assertion failed: $EXIT_STATUS != 0"
-        dialog_throw_error "$ERROR_MSG"
+    local status=$?
+    local message="$1"
+    local height="${2:-}"
+    local width="${3:-}"
+
+    if [ "$status" -ne 0 ]; then
+
+        log_error "Command failed with exit status $status."
+        dialog_throw_error "$message" "$height" "$width"
+
     fi
-    
-    log_debug "DIALOG" "Exit status assertion passed"
 
 }
 
+# Shows a message while a step runs; it does not wait for a key.
+# Arguments: $1 - message text; $2 - height (optional); $3 - width (optional).
 dialog_show_wait() {
-    MESSAGE="$1"
-    
-    log_info "DIALOG" "Showing wait message to user: $MESSAGE"
 
-    DIALOGRC="$THEME" dialog \
-        --backtitle "$BACKTITLE" \
-        --title "Please Wait" \
-        --infobox "\n$MESSAGE" \
-        5 60
+    local message="$1"
+    local height="${2:-$DIALOG_WAIT_HEIGHT}"
+    local width="${3:-$DIALOG_WAIT_WIDTH}"
 
-}
+    log "Wait message: $message"
 
-assert_img_fs() {
-    local IMG_PATH="$1"
-    local EXPECTED_IMG_FSTYPE="$2"
-    
-    log_info "VALIDATE" "Validating filesystem on image: $IMG_PATH"
-    log_var "VALIDATE" "EXPECTED_FSTYPE" "$EXPECTED_IMG_FSTYPE"
-    
-    log_cmd "VALIDATE" "losetup -fP --show $IMG_PATH"
-    local LOOP_DEV
-    LOOP_DEV=$(losetup -fP --show "$IMG_PATH")
-    log_var "VALIDATE" "LOOP_DEV" "$LOOP_DEV"
+    dialog_size "$height" "$width"
 
-    local IMG_FSTYPE
-    log_cmd "VALIDATE" "blkid -o value -s TYPE ${LOOP_DEV}p1"
-    IMG_FSTYPE=$(blkid -o value -s TYPE "${LOOP_DEV}p1")
-    log_var "VALIDATE" "DETECTED_FSTYPE" "${IMG_FSTYPE:-none}"
-
-    log_cmd "VALIDATE" "losetup -d $LOOP_DEV"
-    losetup -d "$LOOP_DEV"
-
-    if [ "$IMG_FSTYPE" != "$EXPECTED_IMG_FSTYPE" ]; then
-        log_error "VALIDATE" "Filesystem validation failed!"
-        log_error "VALIDATE" "Expected: $EXPECTED_IMG_FSTYPE, Found: ${IMG_FSTYPE:-none}"
-        dialog_throw_error "Error: expected filesystem '$EXPECTED_IMG_FSTYPE' on first partition but found '${IMG_FSTYPE:-none}'."
-    fi
-    
-    log_success "VALIDATE" "Filesystem validation passed: $IMG_FSTYPE"
+    dialog --backtitle "$BACKTITLE" \
+           --title "Please Wait" \
+           --infobox "\n$message" \
+           "${DIALOG_SIZE[@]}"
 
 }
 
+# Shows a warning dialog and waits for OK.
+# Arguments: $1 - message text; $2 - height (optional); $3 - width (optional).
 dialog_show_warning() {
-    WARNING_MSG="$1"
-    
-    log_warning "DIALOG" "Displaying warning to user: $WARNING_MSG"
-    
-    DIALOGRC="$THEME" dialog \
-        --backtitle "$BACKTITLE" \
-        --title "⚠ Warning" \
-        --ok-label "OK" \
-        --colors \
-        --msgbox "\n\Z3$WARNING_MSG\Zn" \
-        10 60
-    
-    log_info "DIALOG" "User acknowledged warning"
+
+    local message="$1"
+    local height="${2:-$DIALOG_WARNING_HEIGHT}"
+    local width="${3:-$DIALOG_WARNING_WIDTH}"
+
+    log_warn "Warning shown to the user: $message"
+
+    dialog_size "$height" "$width"
+
+    dialog --backtitle "$BACKTITLE" \
+           --title "⚠ Warning" \
+           --ok-label "OK" \
+           --colors \
+           --msgbox "\n\Z3$message\Zn" \
+           "${DIALOG_SIZE[@]}"
 
 }
 
-log_section "DIRECTORY STRUCTURE CHECK"
+# ==============================================================================
+# 6. IMAGE VALIDATION
+# ==============================================================================
+
+# Ends the repacker with an error when the first partition of an image is not the expected
+# filesystem. The image is attached read-only, so it is never changed. The loop device is always
+# detached before the answer is checked.
+# Arguments: $1 - image path; $2 - expected filesystem type (e.g. ext4).
+assert_img_fs() {
+
+    local img_path="$1"
+    local expected_fstype="$2"
+    local loop_dev
+    local img_fstype
+
+    log "Validating the filesystem of the image: $img_path (expected: $expected_fstype)"
+
+    loop_dev=$(losetup -r -fP --show "$img_path" 2>>"$LOG_FILE")
+
+    if [ -z "$loop_dev" ]; then
+        dialog_throw_error "Could not attach the image '$img_path' to a loop device."
+    fi
+
+    log_debug "Loop device: $loop_dev"
+
+    partprobe "$loop_dev" >> "$LOG_FILE" 2>&1
+    udevadm settle --timeout=30 >> "$LOG_FILE" 2>&1
+
+    img_fstype=$(blkid -o value -s TYPE "${loop_dev}p1" 2>>"$LOG_FILE")
+
+    losetup -d "$loop_dev" 2>>"$LOG_FILE" || log_warn "Could not detach the loop device $loop_dev."
+
+    log_debug "Detected filesystem on the first partition: ${img_fstype:-none}"
+
+    if [ "$img_fstype" != "$expected_fstype" ]; then
+        dialog_throw_error "Expected the filesystem '$expected_fstype' on the first partition of the image, but found '${img_fstype:-none}'."
+    fi
+
+    log "Filesystem validation passed: $img_fstype"
+
+}
+
+# ==============================================================================
+# MAIN FLOW
+# From here on the script runs: only the functions above are used.
+# ==============================================================================
+
+log_rotate || { echo "CRITICAL ERROR: could not create the log directory $LOG_DIR."; exit 1; }
+
+echo "" > "$LOG_FILE"
+
+DATE_TIME=$(date '+%d/%m/%Y %H:%M:%S')
+SCRIPT_START=$(date +%s)
+
+log_header "New Repack Session: $DATE_TIME"
+
+log "Collecting System Info..."
+log "Process ID: $$"
+log "User: $(whoami) (UID: $EUID)"
+log_debug "Hostname: $(hostname)"
+log_debug "Script directory: $SCRIPT_DIR"
+log_debug "Shell: $SHELL ($BASH_VERSION)"
+log_debug "Operating System: $(uname -s) $(uname -r) $(uname -m)"
+log_debug "CPU Cores: $(nproc)"
+log_debug "Total Memory: $(free -h | awk '/^Mem:/ {print $2}')"
+log_debug "Available Disk Space (script directory): $(df -h "$SCRIPT_DIR" | awk 'NR==2 {print $4}')"
+log_debug "fdisk: $(fdisk --version 2>&1 | head -n1)"
+log_debug "rsync: $(rsync --version 2>&1 | head -n1)"
+
+log_var WORK_DIR
+log_var ORIGINAL_IMAGES_DIR
+log_var REPACKED_IMAGES_DIR
+
+# The theme is written to a temporary file (removed by on_exit) and exported, so that every dialog
+# uses it without setting DIALOGRC at each call
+THEME=$(mktemp)
+
+printf "%s\n" "$THEME_CONTENT" > "$THEME"
+
+export DIALOGRC="$THEME"
+
+log_debug "Dialog theme file: $THEME"
+
+log_header "DIRECTORY STRUCTURE CHECK"
 
 if [ ! -d "$ORIGINAL_IMAGES_DIR" ]; then
-    log_warning "DIRECTORIES" "Original images directory does not exist: $ORIGINAL_IMAGES_DIR"
-    log_fs_op "DIRECTORIES" "CREATE" "$ORIGINAL_IMAGES_DIR" "Creating directory"
+    log_warn "Original images directory does not exist: $ORIGINAL_IMAGES_DIR"
+    log "FS Operation: CREATE on '$ORIGINAL_IMAGES_DIR' - Creating directory"
 
     mkdir -p "$ORIGINAL_IMAGES_DIR"
 
-    log_error "DIRECTORIES" "Directory created but no images available"
+    log_error "Directory created but no images available"
     dialog_throw_error "The directory '$ORIGINAL_IMAGES_DIR' did not exist and was created.\nPlease add your Armbian .img files to it and run the script again."
 
 else
-    log_success "DIRECTORIES" "Original images directory exists: $ORIGINAL_IMAGES_DIR"
+    log "Original images directory exists: $ORIGINAL_IMAGES_DIR"
 fi
 
 if [ ! -d "$REPACKED_IMAGES_DIR" ]; then
-    log_warning "DIRECTORIES" "Repacked images directory does not exist: $REPACKED_IMAGES_DIR"
-    log_fs_op "DIRECTORIES" "CREATE" "$REPACKED_IMAGES_DIR" "Creating directory"
+    log_warn "Repacked images directory does not exist: $REPACKED_IMAGES_DIR"
+    log "FS Operation: CREATE on '$REPACKED_IMAGES_DIR' - Creating directory"
     mkdir -p "$REPACKED_IMAGES_DIR"
-    log_success "DIRECTORIES" "Created repacked images directory"
+    log "Created repacked images directory"
 else
-    log_success "DIRECTORIES" "Repacked images directory exists: $REPACKED_IMAGES_DIR"
+    log "Repacked images directory exists: $REPACKED_IMAGES_DIR"
 fi
 
-log_section "IMAGE DISCOVERY"
+log_header "IMAGE DISCOVERY"
 
 # 2. Collect .img files into an array
 # We use a glob and a loop to build the (Tag Description) pairs
 OPTIONS=()
 
-log_info "IMAGE_SCAN" "Scanning for .img files in $ORIGINAL_IMAGES_DIR"
-log_cmd "IMAGE_SCAN" "find $ORIGINAL_IMAGES_DIR -maxdepth 1 -name '*.img' -print0"
+log "Scanning for .img files in $ORIGINAL_IMAGES_DIR"
+log_debug "Executing command: find $ORIGINAL_IMAGES_DIR -maxdepth 1 -name '*.img' -print0"
 
 while IFS= read -r -d $'\0' file; do
 
     FILENAME=$(basename "$file")
-    log_debug "IMAGE_SCAN" "Found image file: $FILENAME"
+    log_debug "Found image file: $FILENAME"
 
     # Tag: filename | Description: size or path
     OPTIONS+=("$FILENAME" "Image file")
 
 done < <(find "$ORIGINAL_IMAGES_DIR" -maxdepth 1 -name "*.img" -print0)
 
-log_var "IMAGE_SCAN" "IMAGES_FOUND" "${#OPTIONS[@]}"
+log_debug "Variable [IMAGES_FOUND] = '${#OPTIONS[@]}'"
 if [ ${#OPTIONS[@]} -gt 0 ]; then
-    log_array "IMAGE_SCAN" "AVAILABLE_IMAGES" "${OPTIONS[@]}"
+    log_debug "AVAILABLE_IMAGES: ${OPTIONS[*]}"
 fi
 
 # 3. Check if any images were found
 if [ ${#OPTIONS[@]} -eq 0 ]; then
-    log_error "IMAGE_SCAN" "No .img files found in directory"
+    log_error "No .img files found in directory"
     dialog_throw_error "No .img files found in '$ORIGINAL_IMAGES_DIR'. Please add some images and try again."
 fi
 
-log_success "IMAGE_SCAN" "Found $((${#OPTIONS[@]}/2)) image(s)"
+log "Found $((${#OPTIONS[@]}/2)) image(s)"
 
-log_section "USER IMAGE SELECTION"
+log_header "USER IMAGE SELECTION"
 
-# --- Improved Dialog Call ---
-# Using 'echo -e' ensures newlines are handled correctly within the substitution
-log_info "USER_INPUT" "Displaying image selection dialog to user"
-IMAGE_NAME=$(DIALOGRC="$THEME" dialog \
-    --backtitle "$BACKTITLE" \
+# Image selection menu. dialog_size runs outside the command substitution: it sets DIALOG_SIZE, and
+# a subshell would lose it
+log "Displaying image selection dialog to user"
+
+dialog_size "auto" "auto" "auto"
+
+IMAGE_NAME=$(dialog --backtitle "$BACKTITLE" \
     --title "Image Selection" \
     --ok-label "Select" \
     --cancel-label "Cancel" \
     --menu "\nSelect an .img file to process:" \
-    15 80 8 \
+    "${DIALOG_SIZE[@]}" \
     "${OPTIONS[@]}" \
     3>&1 1>&2 2>&3)
 
 EXIT_STATUS="$?"
-log_var "USER_INPUT" "DIALOG_EXIT_STATUS" "$EXIT_STATUS"
+log_debug "Variable [DIALOG_EXIT_STATUS] = '$EXIT_STATUS'"
 
 if [ "$EXIT_STATUS" -ne 0 ]; then
-    log_warning "USER_INPUT" "User cancelled image selection"
+    log_warn "User cancelled image selection"
     echo "Selection cancelled."
     exit 0
 fi
 
-log_var "USER_INPUT" "SELECTED_IMAGE" "$IMAGE_NAME"
-log_success "USER_INPUT" "User selected: $IMAGE_NAME"
+log_debug "Variable [SELECTED_IMAGE] = '$IMAGE_NAME'"
+log "User selected: $IMAGE_NAME"
 
 ORIGINAL_IMAGE="$ORIGINAL_IMAGES_DIR/$IMAGE_NAME"
-log_var "MAIN" "ORIGINAL_IMAGE_PATH" "$ORIGINAL_IMAGE"
+log_debug "Variable [ORIGINAL_IMAGE_PATH] = '$ORIGINAL_IMAGE'"
 
-log_section "IMAGE VALIDATION"
+log_header "IMAGE VALIDATION"
 
 dialog_show_wait "Validating image file. Please wait..."
 
 assert_img_fs "$ORIGINAL_IMAGE" "ext4"
 
-log_section "BOOT PARTITION SIZE SELECTION"
+log_header "BOOT PARTITION SIZE SELECTION"
 
-# We are going to test if the image is valid by trying to read its partition table
-# If it fails, we will show an error message and exit
+# BOOT partition size menu. The sizes are MiB (binary), the same unit Armbian uses for BOOTSIZE
+log "Displaying boot partition size selection dialog"
 
-log_info "USER_INPUT" "Displaying boot partition size selection dialog"
-BOOT_SIZE=$(DIALOGRC="$THEME" dialog \
-    --backtitle "$BACKTITLE" \
+dialog_size 15 75 8
+
+BOOT_SIZE=$(dialog --backtitle "$BACKTITLE" \
     --title "Boot Partition Size" \
     --ok-label "Accept" \
     --cancel-label "Cancel" \
     --menu "\nSelect the desired size for the BOOT partition:" \
-    15 75 8 \
-    "512MiB" "512 MB (Recommended for most users)" \
-    "256MiB" "256 MB (Minimum, may cause issues with some devices)" \
+    "${DIALOG_SIZE[@]}" \
+    "512MiB" "512 MiB (Recommended for most users)" \
+    "256MiB" "256 MiB (Armbian default, less room for kernels and initrd)" \
     3>&1 1>&2 2>&3)
 
 EXIT_STATUS="$?"
-log_var "USER_INPUT" "DIALOG_EXIT_STATUS" "$EXIT_STATUS"
+log_debug "Variable [DIALOG_EXIT_STATUS] = '$EXIT_STATUS'"
 
 if [ "$EXIT_STATUS" -ne 0 ]; then
-    log_warning "USER_INPUT" "User cancelled boot size selection"
+    log_warn "User cancelled boot size selection"
     echo "Selection cancelled."
     exit 0
 fi
 
-log_var "USER_INPUT" "SELECTED_BOOT_SIZE" "$BOOT_SIZE"
-log_success "USER_INPUT" "User selected boot size: $BOOT_SIZE"
+log_debug "Variable [SELECTED_BOOT_SIZE] = '$BOOT_SIZE'"
+log "User selected boot size: $BOOT_SIZE"
 
-log_section "IMAGE CREATION AND PARTITIONING"
+log_header "IMAGE CREATION AND PARTITIONING"
 
 dialog_show_wait "Creating new image file. Please wait..."
 
 IMAGE="$REPACKED_IMAGES_DIR/repacked_$IMAGE_NAME"
-log_var "MAIN" "OUTPUT_IMAGE_PATH" "$IMAGE"
+log_debug "Variable [OUTPUT_IMAGE_PATH] = '$IMAGE'"
 
-log_cmd "IMAGE_CREATE" "stat -c%s $ORIGINAL_IMAGE"
+log_debug "Executing command: stat -c%s $ORIGINAL_IMAGE"
 ORIGINAL_SIZE=$(stat -c%s "$ORIGINAL_IMAGE")
-log_var "IMAGE_CREATE" "ORIGINAL_SIZE_BYTES" "$ORIGINAL_SIZE"
+log_debug "Variable [ORIGINAL_SIZE_BYTES] = '$ORIGINAL_SIZE'"
 
-log_info "IMAGE_CREATE" "Creating new image file with size: $ORIGINAL_SIZE bytes"
-log_cmd "IMAGE_CREATE" "truncate -s $ORIGINAL_SIZE $IMAGE"
+log "Creating new image file with size: $ORIGINAL_SIZE bytes"
+# From here on an exit with an error removes the incomplete image (see on_exit)
+IMAGE_IN_PROGRESS="$IMAGE"
+
+log_debug "Executing command: truncate -s $ORIGINAL_SIZE $IMAGE"
 truncate -s "$ORIGINAL_SIZE" "$IMAGE"
 dialog_assert_exit_status "Error creating the image file."
-log_success "IMAGE_CREATE" "Image file created successfully"
+log "Image file created successfully"
 
 dialog_show_wait "Creating partition table. Please wait..."
 
 # Cria o particionamento MBR
-log_info "PARTITION" "Creating MBR partition table"
-log_cmd "PARTITION" "parted -s $IMAGE mklabel msdos"
+log "Creating MBR partition table"
+log_debug "Executing command: parted -s $IMAGE mklabel msdos"
 parted -s "$IMAGE" mklabel msdos
 dialog_assert_exit_status "Error in partitioning system."
-log_success "PARTITION" "MBR partition table created"
+log "MBR partition table created"
 
 # Partição 1: Boot FAT32 (256MB)
-log_info "PARTITION" "Creating partition 1 (BOOT) with size: $BOOT_SIZE"
-log_cmd "PARTITION" "parted -s $IMAGE mkpart primary fat32 1MiB $BOOT_SIZE"
+log "Creating partition 1 (BOOT) with size: $BOOT_SIZE"
+log_debug "Executing command: parted -s $IMAGE mkpart primary fat32 1MiB $BOOT_SIZE"
 parted -s "$IMAGE" mkpart primary fat32 1MiB "$BOOT_SIZE"
 dialog_assert_exit_status "Error: cannot format system."
-log_success "PARTITION" "Boot partition created (1MiB - $BOOT_SIZE)"
+log "Boot partition created (1MiB - $BOOT_SIZE)"
 
-log_info "PARTITION" "Setting boot flag on partition 1"
-log_cmd "PARTITION" "parted -s $IMAGE set 1 boot on"
+log "Setting boot flag on partition 1"
+log_debug "Executing command: parted -s $IMAGE set 1 boot on"
 parted -s "$IMAGE" set 1 boot on
 dialog_assert_exit_status "Error: cannot set boot flag."
-log_success "PARTITION" "Boot flag set on partition 1"
+log "Boot flag set on partition 1"
 
-log_info "PARTITION" "Setting LBA flag on partition 1"
-log_cmd "PARTITION" "parted -s $IMAGE set 1 lba on"
+log "Setting LBA flag on partition 1"
+log_debug "Executing command: parted -s $IMAGE set 1 lba on"
 parted -s "$IMAGE" set 1 lba on
 dialog_assert_exit_status "Error: cannot set LBA flag."
-log_success "PARTITION" "LBA flag set on partition 1"
+log "LBA flag set on partition 1"
 
-log_info "PARTITION" "Creating partition 2 (ROOTFS) from $BOOT_SIZE to 100%"
-log_cmd "PARTITION" "parted -s $IMAGE mkpart primary ext4 $BOOT_SIZE 100%"
+log "Creating partition 2 (ROOTFS) from $BOOT_SIZE to 100%"
+log_debug "Executing command: parted -s $IMAGE mkpart primary ext4 $BOOT_SIZE 100%"
 parted -s "$IMAGE" mkpart primary ext4 "$BOOT_SIZE" 100%
 dialog_assert_exit_status "Error: cannot create ext4 partition"
-log_success "PARTITION" "Root partition created ($BOOT_SIZE - 100%)"
+log "Root partition created ($BOOT_SIZE - 100%)"
 
-log_section "LOOP DEVICE SETUP"
+log_header "LOOP DEVICE SETUP"
 
 dialog_show_wait "Setting up loop devices. Please wait..."
 
-log_info "LOOP_SETUP" "Setting up loop device for repacked image"
-log_cmd "LOOP_SETUP" "losetup -fP --show $IMAGE"
-LOOP=$(losetup -fP --show "$IMAGE")
+log "Setting up loop device for repacked image"
+log_debug "Executing command: losetup -fP --show $IMAGE"
+LOOP_TGT=$(losetup -fP --show "$IMAGE" 2>>"$LOG_FILE")
 dialog_assert_exit_status "Error: cannot setup loop device."
-log_var "LOOP_SETUP" "LOOP" "$LOOP"
-log_success "LOOP_SETUP" "Loop device attached: $LOOP"
+log "Loop device attached: $LOOP_TGT"
 
-log_info "LOOP_SETUP" "Setting up loop device for original image"
-log_cmd "LOOP_SETUP" "losetup -fP --show $ORIGINAL_IMAGE"
-LOOP_ORIG=$(losetup -fP --show "$ORIGINAL_IMAGE")
+# The original image is attached read-only: it must never be modified
+log "Setting up read-only loop device for original image"
+log_debug "Executing command: losetup -r -fP --show $ORIGINAL_IMAGE"
+LOOP_SRC=$(losetup -r -fP --show "$ORIGINAL_IMAGE" 2>>"$LOG_FILE")
 dialog_assert_exit_status "Error: cannot setup loop device for original image."
-log_var "LOOP_SETUP" "LOOP_ORIG" "$LOOP_ORIG"
-log_success "LOOP_SETUP" "Loop device attached: $LOOP_ORIG"
+log "Loop device attached: $LOOP_SRC"
 
-log_section "FILESYSTEM FORMATTING"
+# Wait for udev to create the partition nodes
+udevadm settle --timeout=30 >> "$LOG_FILE" 2>&1
+
+for PART in "${LOOP_TGT}p1" "${LOOP_TGT}p2" "${LOOP_SRC}p1"; do
+
+    if [ ! -b "$PART" ]; then
+        dialog_throw_error "Error: partition device $PART was not created."
+    fi
+
+done
+
+log_header "FILESYSTEM FORMATTING"
 
 dialog_show_wait "Formatting partitions. Please wait..."
 
-# Formata as partições novas
-log_info "FORMAT" "Formatting boot partition as FAT32"
-log_cmd "FORMAT" "mkfs.vfat -n BOOT ${LOOP}p1"
-mkfs.vfat -n BOOT "${LOOP}p1" >/dev/null 2>&1
+log "Formatting boot partition as FAT32"
+log_debug "Executing command: mkfs.vfat -n BOOT ${LOOP_TGT}p1"
+mkfs.vfat -n BOOT "${LOOP_TGT}p1" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot format boot partition."
-log_success "FORMAT" "Boot partition formatted successfully (FAT32, label: BOOT)"
+log "Boot partition formatted successfully (FAT32, label: BOOT)"
 
-log_info "FORMAT" "Formatting rootfs partition as EXT4"
-log_cmd "FORMAT" "mkfs.ext4 -L ROOTFS ${LOOP}p2"
-mkfs.ext4 -L ROOTFS "${LOOP}p2" >/dev/null 2>&1
+log "Formatting rootfs partition as EXT4"
+log_debug "Executing command: mkfs.ext4 -L ROOTFS ${LOOP_TGT}p2"
+mkfs.ext4 -L ROOTFS "${LOOP_TGT}p2" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot format rootfs partition."
-log_success "FORMAT" "Rootfs partition formatted successfully (EXT4, label: ROOTFS)"
+log "Rootfs partition formatted successfully (EXT4, label: ROOTFS)"
 
-log_section "MOUNT OPERATIONS"
+log_header "MOUNT OPERATIONS"
 
 dialog_show_wait "Mounting partitions. Please wait..."
 
-log_info "MOUNT" "Creating mount point directories"
-log_cmd "MOUNT" "mkdir -p $MNT_REPACKED_BOOT $MNT_REPACKED_ROOTFS $MNT_SOURCE_BOOT"
-mkdir -p "$MNT_REPACKED_BOOT" "$MNT_REPACKED_ROOTFS" "$MNT_SOURCE_BOOT"
+log "Creating mount point directories"
+log_debug "Executing command: mkdir -p $MNT_TGT_BOOT $MNT_TGT_ROOT $MNT_SRC_ROOT"
+mkdir -p "$MNT_TGT_BOOT" "$MNT_TGT_ROOT" "$MNT_SRC_ROOT"
 dialog_assert_exit_status "Error: cannot create working directories."
-log_success "MOUNT" "Mount directories created"
+log "Mount directories created"
 
-log_info "MOUNT" "Mounting repacked boot partition"
-log_cmd "MOUNT" "mount ${LOOP}p1 $MNT_REPACKED_BOOT"
-mount "${LOOP}p1" "$MNT_REPACKED_BOOT"
+log "Mounting repacked boot partition"
+log_debug "Executing command: mount ${LOOP_TGT}p1 $MNT_TGT_BOOT"
+mount "${LOOP_TGT}p1" "$MNT_TGT_BOOT" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot mount boot partition."
-log_success "MOUNT" "Mounted ${LOOP}p1 -> $MNT_REPACKED_BOOT"
+log "Mounted ${LOOP_TGT}p1 -> $MNT_TGT_BOOT"
 
-log_info "MOUNT" "Mounting repacked rootfs partition"
-log_cmd "MOUNT" "mount ${LOOP}p2 $MNT_REPACKED_ROOTFS"
-mount "${LOOP}p2" "$MNT_REPACKED_ROOTFS"
+log "Mounting repacked rootfs partition"
+log_debug "Executing command: mount ${LOOP_TGT}p2 $MNT_TGT_ROOT"
+mount "${LOOP_TGT}p2" "$MNT_TGT_ROOT" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot mount rootfs partition."
-log_success "MOUNT" "Mounted ${LOOP}p2 -> $MNT_REPACKED_ROOTFS"
+log "Mounted ${LOOP_TGT}p2 -> $MNT_TGT_ROOT"
 
-log_info "MOUNT" "Mounting original image boot partition"
-log_cmd "MOUNT" "mount ${LOOP_ORIG}p1 $MNT_SOURCE_BOOT"
-mount "${LOOP_ORIG}p1" "$MNT_SOURCE_BOOT"
-dialog_assert_exit_status "Error: cannot mount original image boot partition."
-log_success "MOUNT" "Mounted ${LOOP_ORIG}p1 -> $MNT_SOURCE_BOOT"
+log "Mounting original image partition (read-only)"
+log_debug "Executing command: mount -o ro ${LOOP_SRC}p1 $MNT_SRC_ROOT"
+mount -o ro "${LOOP_SRC}p1" "$MNT_SRC_ROOT" >> "$LOG_FILE" 2>&1
+dialog_assert_exit_status "Error: cannot mount original image partition."
+log "Mounted ${LOOP_SRC}p1 -> $MNT_SRC_ROOT"
 
-log_section "FILE COPY OPERATIONS"
+log_header "FILE COPY OPERATIONS"
+
+df -h "$MNT_SRC_ROOT" "$MNT_TGT_BOOT" "$MNT_TGT_ROOT" >> "$LOG_FILE" 2>&1
 
 dialog_show_wait "Copying boot files. This may take a few minutes..."
 
-log_info "COPY" "Copying boot files from source to repacked boot partition"
-log_debug "COPY" "Source: $MNT_SOURCE_BOOT/boot/"
-log_debug "COPY" "Destination: $MNT_REPACKED_BOOT/"
-log_cmd "COPY" "rsync -rtHL --no-owner --no-group --no-perms $MNT_SOURCE_BOOT/boot/ $MNT_REPACKED_BOOT/"
-rsync -rltHL --no-owner --no-group --no-perms "$MNT_SOURCE_BOOT/boot/" "$MNT_REPACKED_BOOT/"
+log "Copying boot files to the repacked boot partition"
+log_debug "Executing command: rsync ${RSYNC_BOOT_OPTS[*]} --stats $MNT_SRC_ROOT/boot/ $MNT_TGT_BOOT/"
+rsync "${RSYNC_BOOT_OPTS[@]}" --stats "$MNT_SRC_ROOT/boot/" "$MNT_TGT_BOOT/" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot copy boot files."
-log_success "COPY" "Boot files copied successfully"
+log "Boot files copied successfully"
 
 dialog_show_wait "Copying root filesystem. This may take several minutes..."
 
-log_info "COPY" "Copying rootfs files from source to repacked rootfs partition"
-log_debug "COPY" "Source: $MNT_SOURCE_BOOT/"
-log_debug "COPY" "Destination: $MNT_REPACKED_ROOTFS/"
-log_cmd "COPY" "rsync -aAXH $MNT_SOURCE_BOOT/ $MNT_REPACKED_ROOTFS/"
-rsync -aAXH "$MNT_SOURCE_BOOT/" "$MNT_REPACKED_ROOTFS/"
+log "Copying root filesystem to the repacked rootfs partition"
+log_debug "Executing command: rsync ${RSYNC_ROOT_OPTS[*]} --stats $MNT_SRC_ROOT/ $MNT_TGT_ROOT/"
+rsync "${RSYNC_ROOT_OPTS[@]}" --stats "$MNT_SRC_ROOT/" "$MNT_TGT_ROOT/" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot copy rootfs files."
-log_success "COPY" "Rootfs files copied successfully"
+log "Rootfs files copied successfully"
 
-dialog_show_wait "Cleaning up boot directory. Please wait..."
-
-log_info "COPY" "Cleaning boot directory from rootfs"
-log_cmd "COPY" "rm -rf ${MNT_REPACKED_ROOTFS}/boot/*"
-rm -rf "${MNT_REPACKED_ROOTFS:?}/boot/"*
-log_success "COPY" "Boot directory cleaned from rootfs"
-
-log_section "UUID RETRIEVAL AND CONFIGURATION"
+df -h "$MNT_SRC_ROOT" "$MNT_TGT_BOOT" "$MNT_TGT_ROOT" >> "$LOG_FILE" 2>&1
 
 dialog_show_wait "Configuring boot settings. Please wait..."
 
-log_info "UUID" "Retrieving UUIDs for new partitions"
-log_cmd "UUID" "blkid -s UUID -o value ${LOOP}p1"
-NEW_UUID_BOOT=$(blkid -s UUID -o value "$LOOP"p1)
-log_var "UUID" "NEW_UUID_BOOT" "${NEW_UUID_BOOT:-<empty>}"
+log "Retrieving UUIDs for new partitions"
+log_debug "Executing command: blkid -s UUID -o value ${LOOP_TGT}p1"
+NEW_UUID_BOOT=$(blkid -s UUID -o value "${LOOP_TGT}p1")
+log_debug "Variable [NEW_UUID_BOOT] = '${NEW_UUID_BOOT:-<empty>}'"
 
-log_cmd "UUID" "blkid -s UUID -o value ${LOOP}p2"
-NEW_UUID_ROOT=$(blkid -s UUID -o value "$LOOP"p2)
-log_var "UUID" "NEW_UUID_ROOT" "${NEW_UUID_ROOT:-<empty>}"
+log_debug "Executing command: blkid -s UUID -o value ${LOOP_TGT}p2"
+NEW_UUID_ROOT=$(blkid -s UUID -o value "${LOOP_TGT}p2")
+log_debug "Variable [NEW_UUID_ROOT] = '${NEW_UUID_ROOT:-<empty>}'"
 
 if [ -z "$NEW_UUID_BOOT" ]; then
-    log_warning "UUID" "BOOT partition UUID is empty or could not be retrieved"
+
+    log_warn "BOOT partition UUID is empty or could not be retrieved"
     dialog_show_warning "Could not retrieve BOOT partition UUID.\n\nThe fstab file will not include the BOOT UUID, which may cause boot issues on some devices.\n\nPlease verify the image manually after repacking."
 
 else
-    log_success "UUID" "BOOT UUID retrieved successfully: $NEW_UUID_BOOT"
+    log "BOOT UUID retrieved successfully: $NEW_UUID_BOOT"
 fi
 
 if [ -z "$NEW_UUID_ROOT" ]; then
-    log_error "UUID" "ROOT partition UUID is empty or could not be retrieved (CRITICAL)"
+
+    log_error "ROOT partition UUID is empty or could not be retrieved (CRITICAL)"
     dialog_show_warning "CRITICAL: Could not retrieve ROOT partition UUID!\n\narmbianEnv.txt and fstab cannot be updated.\n\nTHIS WILL CAUSE BOOT FAILURE!\n\nPlease check the UUID manually and fix the configuration files."
 
 else
-    log_success "UUID" "ROOT UUID retrieved successfully: $NEW_UUID_ROOT"
 
-    ARMBIAN_ENV_FILE="$MNT_REPACKED_BOOT/armbianEnv.txt"
-    log_var "CONFIG" "ARMBIAN_ENV_FILE" "$ARMBIAN_ENV_FILE"
+    log "ROOT UUID retrieved successfully: $NEW_UUID_ROOT"
+
+    ARMBIAN_ENV_FILE="$MNT_TGT_BOOT/armbianEnv.txt"
+    log_debug "Variable [ARMBIAN_ENV_FILE] = '$ARMBIAN_ENV_FILE'"
 
     if [ -f "$ARMBIAN_ENV_FILE" ]; then
-        log_info "CONFIG" "armbianEnv.txt found, updating with ROOT UUID"
-        log_fs_op "CONFIG" "BACKUP" "$ARMBIAN_ENV_FILE" "Creating backup"
+        log "armbianEnv.txt found, updating with ROOT UUID"
+        log "FS Operation: BACKUP on '$ARMBIAN_ENV_FILE' - Creating backup"
 
-        cp "$ARMBIAN_ENV_FILE" "$MNT_REPACKED_BOOT/armbianEnv.txt.bak"
-        log_success "CONFIG" "Backup created: armbianEnv.txt.bak"
+        cp "$ARMBIAN_ENV_FILE" "$MNT_TGT_BOOT/armbianEnv.txt.bak"
+        log "Backup created: armbianEnv.txt.bak"
 
-        log_cmd "CONFIG" "sed -i '/^[[:space:]]*#*[[:space:]]*rootdev/d' $ARMBIAN_ENV_FILE"
+        log_debug "Executing command: sed -i '/^[[:space:]]*#*[[:space:]]*rootdev/d' $ARMBIAN_ENV_FILE"
         sed -i '/^[[:space:]]*#*[[:space:]]*rootdev/d' "$ARMBIAN_ENV_FILE"
-        log_debug "CONFIG" "Removed old rootdev entries from armbianEnv.txt"
+        log_debug "Removed old rootdev entries from armbianEnv.txt"
 
-        log_cmd "CONFIG" "echo 'rootdev=UUID=$NEW_UUID_ROOT' >> $ARMBIAN_ENV_FILE"
+        log_debug "Executing command: echo 'rootdev=UUID=$NEW_UUID_ROOT' >> $ARMBIAN_ENV_FILE"
         echo "rootdev=UUID=$NEW_UUID_ROOT" >>"$ARMBIAN_ENV_FILE"
-        log_success "CONFIG" "Updated armbianEnv.txt with new ROOT UUID"
+        log "Updated armbianEnv.txt with new ROOT UUID"
 
     else
-        log_error "CONFIG" "armbianEnv.txt not found at expected location"
+        log_error "armbianEnv.txt not found at expected location"
         dialog_show_warning "armbianEnv.txt not found in boot partition!\n\nThe system will not boot without this file.\n\nPlease create the file manually with:\nrootdev=UUID=$NEW_UUID_ROOT"
 
     fi
 
 fi
 
-log_section "FSTAB CONFIGURATION"
+log_header "FSTAB CONFIGURATION"
 
 if [ -n "$NEW_UUID_BOOT" ] && [ -n "$NEW_UUID_ROOT" ]; then
-    log_info "FSTAB" "Both UUIDs available, updating fstab"
 
-    FSTAB_FILE="${MNT_REPACKED_ROOTFS:?}/etc/fstab"
-    log_var "FSTAB" "FSTAB_FILE" "$FSTAB_FILE"
+    log "Both UUIDs available, updating fstab"
+
+    FSTAB_FILE="${MNT_TGT_ROOT:?}/etc/fstab"
+    log_debug "Variable [FSTAB_FILE] = '$FSTAB_FILE'"
 
     if [ -f "$FSTAB_FILE" ]; then
-        log_info "FSTAB" "fstab file found, creating new configuration"
-        log_fs_op "FSTAB" "BACKUP" "$FSTAB_FILE" "Creating backup"
+
+        log "fstab file found, creating new configuration"
+        log "FS Operation: BACKUP on '$FSTAB_FILE' - Creating backup"
 
         cp "$FSTAB_FILE" "$FSTAB_FILE".bak
-        log_success "FSTAB" "Backup created: fstab.bak"
+        log "Backup created: fstab.bak"
 
-        log_info "FSTAB" "Writing new fstab with updated UUIDs"
+        log "Writing new fstab with updated UUIDs"
         echo "# <file system> <mount point> <type> <options> <dump> <pass>" >"$FSTAB_FILE"
         {
             echo "tmpfs /tmp tmpfs defaults,nosuid 0 0"
             echo "UUID=$NEW_UUID_ROOT / ext4 defaults,noatime,commit=600,errors=remount-ro 0 1"
             echo "UUID=$NEW_UUID_BOOT /boot vfat defaults,noatime,umask=0077 0 2"
         } >>"$FSTAB_FILE"
-        log_success "FSTAB" "fstab updated successfully with:"
-        log_debug "FSTAB" "  - ROOT UUID: $NEW_UUID_ROOT"
-        log_debug "FSTAB" "  - BOOT UUID: $NEW_UUID_BOOT"
+        log "fstab updated successfully with:"
+        log_debug "  - ROOT UUID: $NEW_UUID_ROOT"
+        log_debug "  - BOOT UUID: $NEW_UUID_BOOT"
 
     else
-        log_error "FSTAB" "fstab file not found at $FSTAB_FILE"
+        log_error "fstab file not found at $FSTAB_FILE"
         dialog_show_warning "fstab file not found in /etc/fstab!\n\nThe system may not mount partitions correctly.\n\nPlease create a proper fstab file manually."
 
     fi
 
 else
-    log_warning "FSTAB" "One or both UUIDs missing, skipping fstab update"
-    log_debug "FSTAB" "BOOT UUID present: $([[ -n \"$NEW_UUID_BOOT\" ]] && echo 'YES' || echo 'NO')"
-    log_debug "FSTAB" "ROOT UUID present: $([[ -n \"$NEW_UUID_ROOT\" ]] && echo 'YES' || echo 'NO')"
+
+    log_warn "One or both UUIDs missing, skipping fstab update"
+    log_debug "BOOT UUID present: $([ -n "$NEW_UUID_BOOT" ] && echo 'YES' || echo 'NO')"
+    log_debug "ROOT UUID present: $([ -n "$NEW_UUID_ROOT" ] && echo 'YES' || echo 'NO')"
+    
 fi
 
-log_section "FINAL CLEANUP AND COMPLETION"
+log_header "FINAL CLEANUP AND COMPLETION"
 
 dialog_show_wait "Finalizing and cleaning up. Please wait..."
 
-cleanup
+cleanup_mounts
 
-log_info "COMPLETE" "Image repacking completed successfully!"
-log_var "COMPLETE" "OUTPUT_IMAGE" "$IMAGE"
-log_info "COMPLETE" "You can find your repacked image at: $IMAGE"
+# The image is complete: from here on an exit does not remove it
+IMAGE_IN_PROGRESS=""
+
+log "Image repacking completed successfully!"
+log_debug "Variable [OUTPUT_IMAGE] = '$IMAGE'"
+log "You can find your repacked image at: $IMAGE"
 
 {
     echo ""
@@ -780,14 +1112,15 @@ log_info "COMPLETE" "You can find your repacked image at: $IMAGE"
     echo ""
 } >>"$LOG_FILE"
 
-log_success "COMPLETE" "All operations completed successfully!"
-log_info "LOG_SYSTEM" "Detailed log saved to: $LOG_FILE"
+log "All operations completed successfully!"
+log "Detailed log saved to: $LOG_FILE"
 
-DIALOGRC="$THEME" dialog \
-    --backtitle "$BACKTITLE" \
+dialog_size 14 70
+
+dialog --backtitle "$BACKTITLE" \
     --title "Success" \
     --ok-label "OK" \
     --msgbox "\nImage repacked successfully!\n\nOutput file:\n$IMAGE\n\nBoot UUID: ${NEW_UUID_BOOT:-N/A}\nRoot UUID: ${NEW_UUID_ROOT:-N/A}" \
-    12 70
+    "${DIALOG_SIZE[@]}"
 
 exit 0
