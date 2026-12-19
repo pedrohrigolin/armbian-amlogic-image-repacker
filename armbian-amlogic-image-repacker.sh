@@ -20,10 +20,10 @@ fi
 # in sbin directories, which are missing from the PATH of a shell started with "su" (without "-"),
 # and the repacker would only notice it in the middle of the work. Not checked: coreutils, grep,
 # sed, findutils and the other packages that are always installed on Debian and Ubuntu.
-# Packages (Debian/Ubuntu): pv, ncurses-bin, dialog, dosfstools, e2fsprogs, util-linux, fdisk,
-# parted, rsync and udev.
+# Packages (Debian/Ubuntu): ncurses-bin, dialog, dosfstools, e2fsprogs, util-linux, fdisk,
+# diffutils, rsync and udev.
 # ------------------------------------------------------------------------------
-REQUIRED_COMMANDS=(awk blkid clear dialog fdisk flock losetup mkfs.ext4 mkfs.vfat mount parted partprobe pv rsync tput udevadm umount)
+REQUIRED_COMMANDS=(awk blkid clear cmp dialog dumpe2fs fdisk flock losetup mkfs.ext4 mkfs.vfat mount rsync tput udevadm umount)
 
 MISSING_COMMANDS=()
 
@@ -36,7 +36,7 @@ done
 if [ ${#MISSING_COMMANDS[@]} -ne 0 ]; then
 
     echo "CRITICAL ERROR: command(s) not found: ${MISSING_COMMANDS[*]}"
-    echo "Install them with: apt install pv ncurses-bin dialog dosfstools e2fsprogs util-linux fdisk parted rsync udev"
+    echo "Install them with: apt install ncurses-bin dialog dosfstools e2fsprogs util-linux fdisk diffutils rsync udev"
     echo "If the packages are installed, the PATH of this shell may lack /sbin and /usr/sbin."
     echo "Run the repacker with sudo (or start the shell with 'su -') and try again."
     exit 1
@@ -109,6 +109,35 @@ RSYNC_BOOT_OPTS=(-rtL --no-owner --no-group --no-perms)
 RSYNC_ROOT_OPTS=(-aAXH --numeric-ids --exclude='/boot/*' --exclude='/lost+found')
 
 # ------------------------------------------------------------------------------
+# SPACE CHECK (same rules as the installer)
+# rsync --dry-run measures the bytes of data that will be copied, with the same options as the real
+# copy. On top of that:
+#   BOOT: only 95% of the partition is usable (FAT tables and cluster rounding). It is never larger
+#         than BOOT_MAX_MIB: a bigger /boot means files that should be removed from the original image.
+#   ROOT: data + allowance per file and per directory (block rounding) + 256 MiB that must stay
+#         free; only 95% of the partition is usable (ext4 inode tables and journal).
+# ------------------------------------------------------------------------------
+BOOT_USABLE_PERCENT=95
+BOOT_MAX_MIB=512
+ROOT_USABLE_PERCENT=95
+ROOT_HEADROOM_BYTES=$((256 * 1048576))
+WASTE_PER_FILE=2048
+WASTE_PER_DIR=4096
+
+# Empty destination of the dry-runs
+CHECK_DST_DIR="${WORK_DIR}/dry_run_dst"
+
+# Facts about the original image, filled by the functions of section 7. Empty until then
+SRC_PTTYPE=""
+SRC_P1_START=""
+EXT4_FEATURES=""
+EXT4_BLOCK_SIZE=""
+EXT4_INODE_SIZE=""
+BOOT_USED_BYTES=""
+ROOT_USED_BYTES=""
+ROOT_NEED_BYTES=""
+
+# ------------------------------------------------------------------------------
 # DIALOG THEME (Rosé Pine)
 # Written to a temporary file by the main flow and exported as DIALOGRC, so every dialog uses it.
 # No leading or trailing spaces, only standard ANSI color names.
@@ -133,6 +162,7 @@ item_selected_color = (WHITE,MAGENTA,ON)"
 #   1. Logging                      4. Exit handling
 #   2. Formatting helpers           5. Dialog helpers
 #   3. Terminal and dialog size     6. Image validation
+#                                   7. Source analysis and space check
 # ==============================================================================
 
 # ==============================================================================
@@ -234,6 +264,16 @@ log_rotate() {
 format_hms() {
 
     printf '%02d:%02d:%02d' $(( $1 / 3600 )) $(( $1 % 3600 / 60 )) $(( $1 % 60 ))
+
+}
+
+# Formats a byte count using IEC units and a byte suffix.
+# Arguments: $1 - non-negative byte count.
+# Output: a formatted value such as "1.5GiB"; falls back to "<bytes> bytes" when numfmt cannot
+# format the value.
+fmt_bytes() {
+
+    numfmt --to=iec-i --suffix=B --round=nearest --format=%.1f "$1" 2>/dev/null || echo "$1 bytes"
 
 }
 
@@ -551,6 +591,8 @@ DIALOG_WAIT_HEIGHT=7
 DIALOG_WAIT_WIDTH=60
 DIALOG_WARNING_HEIGHT=14
 DIALOG_WARNING_WIDTH=64
+DIALOG_CONFIRM_HEIGHT=12
+DIALOG_CONFIRM_WIDTH=64
 
 # Shows an error dialog and ends the repacker with status 1 (on_exit does the cleanup).
 # Arguments: $1 - message text; $2 - height (optional); $3 - width (optional).
@@ -633,6 +675,46 @@ dialog_show_warning() {
 
 }
 
+# Asks a question with two buttons and waits for the answer. Returns 0 when the first button is
+# chosen, and 1 for the second one or for Esc.
+# Arguments: $1 - message text; $2 - label of the first button; $3 - label of the second button;
+# $4 - height (optional); $5 - width (optional); $6 - "no" to make the second button the default
+# one (optional).
+dialog_confirm() {
+
+    local message="$1"
+    local yes_label="$2"
+    local no_label="$3"
+    local height="${4:-$DIALOG_CONFIRM_HEIGHT}"
+    local width="${5:-$DIALOG_CONFIRM_WIDTH}"
+    local default_button="${6:-}"
+    local default_option=()
+    local status
+
+    if [ "$default_button" = "no" ]; then
+        default_option=(--defaultno)
+    fi
+
+    log "Question shown to the user: $message"
+
+    dialog_size "$height" "$width"
+
+    dialog --backtitle "$BACKTITLE" \
+           --title "Confirm" \
+           "${default_option[@]}" \
+           --yes-label "$yes_label" \
+           --no-label "$no_label" \
+           --yesno "\n$message" \
+           "${DIALOG_SIZE[@]}"
+
+    status=$?
+
+    log "Answer: $([ "$status" -eq 0 ] && echo "$yes_label" || echo "$no_label") (dialog exit status $status)"
+
+    [ "$status" -eq 0 ]
+
+}
+
 # ==============================================================================
 # 6. IMAGE VALIDATION
 # ==============================================================================
@@ -658,7 +740,6 @@ assert_img_fs() {
 
     log_debug "Loop device: $loop_dev"
 
-    partprobe "$loop_dev" >> "$LOG_FILE" 2>&1
     udevadm settle --timeout=30 >> "$LOG_FILE" 2>&1
 
     img_fstype=$(blkid -o value -s TYPE "${loop_dev}p1" 2>>"$LOG_FILE")
@@ -672,6 +753,169 @@ assert_img_fs() {
     fi
 
     log "Filesystem validation passed: $img_fstype"
+
+}
+
+# ==============================================================================
+# 7. SOURCE ANALYSIS AND SPACE CHECK
+# Read the facts of the original image and measure what has to be copied. They set the globals
+# declared at the top (SRC_*, EXT4_*, *_BYTES) and are called outside $( ), so that an error ends
+# the repacker through dialog_throw_error. They need the original image attached (LOOP_SRC) and
+# mounted read-only (MNT_SRC_ROOT).
+# ==============================================================================
+
+# Reads the type of the partition table and the start sector of the first partition of the original
+# image. The lowest start is used in case the table is out of order. The image has no table when
+# fdisk prints no partition.
+read_source_layout() {
+
+    SRC_PTTYPE=$(blkid -o value -s PTTYPE "$ORIGINAL_IMAGE" 2>>"$LOG_FILE")
+
+    SRC_P1_START=$(LC_ALL=C fdisk -l -o Start "$ORIGINAL_IMAGE" 2>>"$LOG_FILE" \
+        | awk '/^ *Start/ {f=1; next} f && NF {print $1}' | sort -n | head -n 1)
+
+    log_debug "Variable [SRC_PTTYPE] = '${SRC_PTTYPE:-<empty>}'"
+    log_debug "Variable [SRC_P1_START] = '${SRC_P1_START:-<empty>}'"
+
+    if ! [[ "$SRC_P1_START" =~ ^[0-9]+$ ]]; then
+        dialog_throw_error "Error: cannot read the partition table of the original image."
+    fi
+
+}
+
+# Reads the ext4 traits of the first partition of the original image: the features, the block size
+# and the inode size. The new ROOTFS is created with exactly these, so that it never has a feature
+# that the original image does not have (the defaults of mkfs.ext4 change with the version of
+# e2fsprogs of the PC, and a kernel that does not know a feature cannot mount the filesystem).
+# Features that only mean "the filesystem is in use" are not features to create.
+read_ext4_traits() {
+
+    local info
+
+    info=$(LC_ALL=C dumpe2fs -h "${LOOP_SRC}p1" 2>>"$LOG_FILE")
+
+    EXT4_FEATURES=$(sed -n 's/^Filesystem features:[[:space:]]*//p' <<< "$info" \
+        | tr ' ' '\n' | grep -vxE 'needs_recovery|orphan_present|journal_dev|recover|' | paste -sd,)
+
+    EXT4_BLOCK_SIZE=$(awk -F: '$1 == "Block size" {gsub(/[[:space:]]/, "", $2); print $2}' <<< "$info")
+
+    EXT4_INODE_SIZE=$(awk -F: '$1 == "Inode size" {gsub(/[[:space:]]/, "", $2); print $2}' <<< "$info")
+
+    log_debug "Variable [EXT4_FEATURES] = '${EXT4_FEATURES:-<empty>}'"
+    log_debug "Variable [EXT4_BLOCK_SIZE] = '${EXT4_BLOCK_SIZE:-<empty>}'"
+    log_debug "Variable [EXT4_INODE_SIZE] = '${EXT4_INODE_SIZE:-<empty>}'"
+
+    if [ -z "$EXT4_FEATURES" ] || ! [[ "$EXT4_BLOCK_SIZE" =~ ^[0-9]+$ ]] || ! [[ "$EXT4_INODE_SIZE" =~ ^[0-9]+$ ]]; then
+        dialog_throw_error "Error: cannot read the ext4 features of the original image."
+    fi
+
+}
+
+# Runs rsync with the given options plus --dry-run --stats against the empty CHECK_DST_DIR and prints
+# ONLY the summary lines. Returns the exit status of rsync (the pipeline would return grep's).
+# The size used is "Total transferred file size": it counts hard-linked files once, like the real
+# copy does. "Total file size" counts every link, and overestimates the space on images with many.
+# Arguments: $1 - source directory; the other arguments - rsync options.
+rsync_dry_run_stats() {
+
+    local src="$1"
+    local rc
+
+    shift
+
+    LC_ALL=C rsync "$@" --dry-run --stats "$src"/ "$CHECK_DST_DIR"/ 2>>"$LOG_FILE" \
+        | grep -E '^(Number of files|Total transferred file size)'
+
+    rc=${PIPESTATUS[0]}
+
+    return "$rc"
+
+}
+
+# Measures the files that go to the BOOT partition (the /boot of the original image).
+# Sets: BOOT_USED_BYTES.
+measure_boot() {
+
+    local stats
+    local rc
+
+    log_debug "Executing command: rsync ${RSYNC_BOOT_OPTS[*]} --dry-run --stats $MNT_SRC_ROOT/boot/ $CHECK_DST_DIR/"
+
+    stats=$(rsync_dry_run_stats "$MNT_SRC_ROOT/boot" "${RSYNC_BOOT_OPTS[@]}")
+    rc=$?
+
+    log_debug "BOOT dry-run summary (rsync exit status $rc): $(tr '\n' ' ' <<< "$stats")"
+
+    if [ "$rc" -ne 0 ]; then
+        dialog_throw_error "Error: cannot measure the /boot of the original image.\n\nDoes the image have a /boot directory?"
+    fi
+
+    BOOT_USED_BYTES=$(grep '^Total transferred file size' <<< "$stats" | tr -dc '0-9')
+
+    if ! [[ "$BOOT_USED_BYTES" =~ ^[0-9]+$ ]]; then
+        dialog_throw_error "Error: cannot read the size of the /boot of the original image."
+    fi
+
+    log "BOOT: the files to copy have $BOOT_USED_BYTES bytes"
+
+}
+
+# Measures the files that go to the ROOTFS partition (everything except /boot) and the space the
+# partition needs for them: the data, an allowance for block rounding per file and per directory, and
+# the headroom that must stay free.
+# Sets: ROOT_USED_BYTES and ROOT_NEED_BYTES.
+measure_root() {
+
+    local stats
+    local rc
+    local files
+    local regular
+    local dirs
+    local waste
+
+    log_debug "Executing command: rsync ${RSYNC_ROOT_OPTS[*]} --dry-run --stats $MNT_SRC_ROOT/ $CHECK_DST_DIR/"
+
+    stats=$(rsync_dry_run_stats "$MNT_SRC_ROOT" "${RSYNC_ROOT_OPTS[@]}")
+    rc=$?
+
+    log_debug "ROOT dry-run summary (rsync exit status $rc): $(tr '\n' ' ' <<< "$stats")"
+
+    if [ "$rc" -ne 0 ]; then
+        dialog_throw_error "Error: cannot measure the root filesystem of the original image."
+    fi
+
+    ROOT_USED_BYTES=$(grep '^Total transferred file size' <<< "$stats" | tr -dc '0-9')
+
+    if ! [[ "$ROOT_USED_BYTES" =~ ^[0-9]+$ ]]; then
+        dialog_throw_error "Error: cannot read the size of the root filesystem of the original image."
+    fi
+
+    # Falls back to the total number of files if this rsync does not print the breakdown
+    files=$(sed -nE 's/^Number of files: ([0-9,]+).*/\1/p' <<< "$stats" | tr -d ',')
+    regular=$(sed -nE 's/.*reg: ([0-9,]+).*/\1/p' <<< "$stats" | tr -d ',')
+    dirs=$(sed -nE 's/.*dir: ([0-9,]+).*/\1/p' <<< "$stats" | tr -d ',')
+
+    waste=$(( ${regular:-${files:-0}} * WASTE_PER_FILE + ${dirs:-0} * WASTE_PER_DIR ))
+
+    ROOT_NEED_BYTES=$(( ROOT_USED_BYTES + waste + ROOT_HEADROOM_BYTES ))
+
+    log "ROOT: data=$ROOT_USED_BYTES bytes | block allowance=$waste | headroom=$ROOT_HEADROOM_BYTES | needed=$ROOT_NEED_BYTES"
+
+}
+
+# Prints the usable bytes of a BOOT partition.
+# Arguments: $1 - size of the partition in MiB.
+boot_usable_bytes() {
+
+    echo $(( $1 * 1048576 * BOOT_USABLE_PERCENT / 100 ))
+
+}
+
+# Returns 0 when the /boot of the original image fits in a BOOT partition of the given size.
+# Arguments: $1 - size of the partition in MiB.
+boot_fits() {
+
+    [ "$BOOT_USED_BYTES" -le "$(boot_usable_bytes "$1")" ]
 
 }
 
@@ -697,7 +941,7 @@ log_debug "Script directory: $SCRIPT_DIR"
 log_debug "Shell: $SHELL ($BASH_VERSION)"
 log_debug "Operating System: $(uname -s) $(uname -r) $(uname -m)"
 log_debug "CPU Cores: $(nproc)"
-log_debug "Total Memory: $(free -h | awk '/^Mem:/ {print $2}')"
+log_debug "Total Memory: $(awk '/^MemTotal/ {printf "%.1f GiB", $2/1048576}' /proc/meminfo)"
 log_debug "Available Disk Space (script directory): $(df -h "$SCRIPT_DIR" | awk 'NR==2 {print $4}')"
 log_debug "fdisk: $(fdisk --version 2>&1 | head -n1)"
 log_debug "rsync: $(rsync --version 2>&1 | head -n1)"
@@ -759,7 +1003,7 @@ while IFS= read -r -d $'\0' file; do
 
 done < <(find "$ORIGINAL_IMAGES_DIR" -maxdepth 1 -name "*.img" -print0)
 
-log_debug "Variable [IMAGES_FOUND] = '${#OPTIONS[@]}'"
+log_debug "Variable [IMAGES_FOUND] = '$((${#OPTIONS[@]}/2))'"
 if [ ${#OPTIONS[@]} -gt 0 ]; then
     log_debug "AVAILABLE_IMAGES: ${OPTIONS[*]}"
 fi
@@ -810,21 +1054,63 @@ dialog_show_wait "Validating image file. Please wait..."
 
 assert_img_fs "$ORIGINAL_IMAGE" "ext4"
 
+log_header "SOURCE IMAGE ANALYSIS"
+
+dialog_show_wait "Reading the original image. Please wait..."
+
+log "Creating mount point directories"
+log_debug "Executing command: mkdir -p $MNT_SRC_ROOT $MNT_TGT_BOOT $MNT_TGT_ROOT $CHECK_DST_DIR"
+mkdir -p "$MNT_SRC_ROOT" "$MNT_TGT_BOOT" "$MNT_TGT_ROOT" "$CHECK_DST_DIR"
+dialog_assert_exit_status "Error: cannot create working directories."
+log "Mount directories created"
+
+# The original image is attached read-only: it must never be modified
+log "Setting up read-only loop device for original image"
+log_debug "Executing command: losetup -r -fP --show $ORIGINAL_IMAGE"
+LOOP_SRC=$(losetup -r -fP --show "$ORIGINAL_IMAGE" 2>>"$LOG_FILE")
+dialog_assert_exit_status "Error: cannot setup loop device for original image."
+log "Loop device attached: $LOOP_SRC"
+
+# Wait for udev to create the partition nodes
+udevadm settle --timeout=30 >> "$LOG_FILE" 2>&1
+
+if [ ! -b "${LOOP_SRC}p1" ]; then
+    dialog_throw_error "Error: partition device ${LOOP_SRC}p1 was not created."
+fi
+
+log "Mounting original image partition (read-only)"
+log_debug "Executing command: mount -o ro ${LOOP_SRC}p1 $MNT_SRC_ROOT"
+mount -o ro "${LOOP_SRC}p1" "$MNT_SRC_ROOT" >> "$LOG_FILE" 2>&1
+dialog_assert_exit_status "Error: cannot mount the original image partition read-only."
+log "Mounted ${LOOP_SRC}p1 -> $MNT_SRC_ROOT"
+
+read_source_layout
+
+read_ext4_traits
+
+dialog_show_wait "Measuring the boot files. Please wait..."
+
+measure_boot
+
+dialog_show_wait "Measuring the root filesystem. This may take a while..."
+
+measure_root
+
 log_header "BOOT PARTITION SIZE SELECTION"
 
 # BOOT partition size menu. The sizes are MiB (binary), the same unit Armbian uses for BOOTSIZE
 log "Displaying boot partition size selection dialog"
 
-dialog_size 15 75 8
+dialog_size 17 75 8
 
 BOOT_SIZE=$(dialog --backtitle "$BACKTITLE" \
     --title "Boot Partition Size" \
     --ok-label "Accept" \
     --cancel-label "Cancel" \
-    --menu "\nSelect the desired size for the BOOT partition:" \
+    --menu "\nThe /boot of this image has $(fmt_bytes "$BOOT_USED_BYTES") of files.\n\nSelect the desired size for the BOOT partition:" \
     "${DIALOG_SIZE[@]}" \
     "512MiB" "512 MiB (Recommended for most users)" \
-    "256MiB" "256 MiB (Armbian default, less room for kernels and initrd)" \
+    "256MiB" "256 MiB (Armbian default, less room for kernels)" \
     3>&1 1>&2 2>&3)
 
 EXIT_STATUS="$?"
@@ -839,63 +1125,233 @@ fi
 log_debug "Variable [SELECTED_BOOT_SIZE] = '$BOOT_SIZE'"
 log "User selected boot size: $BOOT_SIZE"
 
-log_header "IMAGE CREATION AND PARTITIONING"
+BOOT_MIB="${BOOT_SIZE%MiB}"
 
-dialog_show_wait "Creating new image file. Please wait..."
+# The BOOT partition must hold the /boot of the original image. A bigger partition is offered when
+# the chosen one is too small; when not even the biggest one holds it, the files have to be reduced
+if ! boot_fits "$BOOT_MIB"; then
+
+    log_warn "The /boot ($BOOT_USED_BYTES bytes) does not fit in $BOOT_MIB MiB ($(boot_usable_bytes "$BOOT_MIB") usable bytes)"
+
+    if [ "$BOOT_MIB" -lt "$BOOT_MAX_MIB" ] && boot_fits "$BOOT_MAX_MIB"; then
+
+        if dialog_confirm "The /boot of this image has $(fmt_bytes "$BOOT_USED_BYTES") of files, but only $(fmt_bytes "$(boot_usable_bytes "$BOOT_MIB")") of a ${BOOT_MIB} MiB partition can be used.\n\nUse ${BOOT_MAX_MIB} MiB for the BOOT partition?" "Use ${BOOT_MAX_MIB} MiB" "Exit" 13 66; then
+
+            BOOT_MIB="$BOOT_MAX_MIB"
+            BOOT_SIZE="${BOOT_MAX_MIB}MiB"
+
+            log "Boot size changed to $BOOT_SIZE"
+
+        else
+
+            EXIT_NOTE="Nothing was modified."
+            exit 0
+
+        fi
+
+    else
+
+        dialog_throw_error "The /boot of this image has $(fmt_bytes "$BOOT_USED_BYTES") of files, more than fits in a ${BOOT_MAX_MIB} MiB partition.\n\nRemove files from the /boot of the original image (old kernels and initrd images) and run the repacker again." 13 66
+
+    fi
+
+fi
+
+log_header "IMAGE LAYOUT AND SIZE"
 
 IMAGE="$REPACKED_IMAGES_DIR/repacked_$IMAGE_NAME"
 log_debug "Variable [OUTPUT_IMAGE_PATH] = '$IMAGE'"
+
+# The first partition starts where it started in the original image, but never before sector 2048
+if [ "$SRC_P1_START" -gt 2048 ]; then
+    P1_START="$SRC_P1_START"
+else
+    P1_START=2048
+fi
+
+BOOT_SECTORS=$(( BOOT_MIB * 2048 ))
+P2_START=$(( P1_START + BOOT_SECTORS ))
+
+log_debug "Variable [P1_START] = '$P1_START'"
+log_debug "Variable [BOOT_SECTORS] = '$BOOT_SECTORS'"
+log_debug "Variable [P2_START] = '$P2_START'"
 
 log_debug "Executing command: stat -c%s $ORIGINAL_IMAGE"
 ORIGINAL_SIZE=$(stat -c%s "$ORIGINAL_IMAGE")
 log_debug "Variable [ORIGINAL_SIZE_BYTES] = '$ORIGINAL_SIZE'"
 
-log "Creating new image file with size: $ORIGINAL_SIZE bytes"
+# The output has the size of the original image when the root filesystem fits in it
+OUTPUT_SIZE="$ORIGINAL_SIZE"
+ROOT_CAPACITY=$(( OUTPUT_SIZE - P2_START * 512 ))
+ROOT_USABLE=$(( ROOT_CAPACITY * ROOT_USABLE_PERCENT / 100 ))
+
+log "ROOT: needed=$ROOT_NEED_BYTES bytes | usable with the size of the original image=$ROOT_USABLE bytes"
+
+if [ "$ROOT_NEED_BYTES" -gt "$ROOT_USABLE" ]; then
+
+    ROOT_CAPACITY_NEEDED=$(( (ROOT_NEED_BYTES * 100 + ROOT_USABLE_PERCENT - 1) / ROOT_USABLE_PERCENT ))
+    NEW_SIZE=$(( P2_START * 512 + ROOT_CAPACITY_NEEDED ))
+    NEW_SIZE=$(( (NEW_SIZE + 1048575) / 1048576 * 1048576 ))
+
+    log_warn "The root filesystem does not fit in an image of $OUTPUT_SIZE bytes: it needs $NEW_SIZE bytes"
+
+    if dialog_confirm "The root filesystem does not fit in an image of the same size as the original.\n\nOriginal image:  $(fmt_bytes "$ORIGINAL_SIZE")\nNew image:       $(fmt_bytes "$NEW_SIZE")\n\nThe new size holds the files, the BOOT partition and at least $((ROOT_HEADROOM_BYTES / 1048576)) MiB of free space.\n\nIncrease the size of the image?" "Increase" "Exit" 16 70; then
+
+        OUTPUT_SIZE="$NEW_SIZE"
+
+        log "Output image size increased to $OUTPUT_SIZE bytes"
+
+    else
+
+        EXIT_NOTE="Nothing was modified."
+        exit 0
+
+    fi
+
+fi
+
+# The space of the PC where the image is written: the file is sparse at first, and a disk that is too
+# small would only fail in the middle of the copy. The old image, if any, is replaced and frees its space
+HOST_FREE=$(df -B1 --output=avail "$REPACKED_IMAGES_DIR" 2>>"$LOG_FILE" | tail -n 1 | tr -dc '0-9')
+OLD_IMAGE_SIZE=0
+
+if [ -f "$IMAGE" ]; then
+    OLD_IMAGE_SIZE=$(stat -c%s "$IMAGE")
+fi
+
+log_debug "Variable [HOST_FREE] = '${HOST_FREE:-<empty>}'"
+
+if [[ "$HOST_FREE" =~ ^[0-9]+$ ]] && [ "$OUTPUT_SIZE" -gt $(( HOST_FREE + OLD_IMAGE_SIZE )) ]; then
+
+    dialog_throw_error "There is not enough free space in:\n$REPACKED_IMAGES_DIR\n\nThe image needs $(fmt_bytes "$OUTPUT_SIZE") and only $(fmt_bytes "$HOST_FREE") are free." 13 66
+
+fi
+
+if [ -e "$IMAGE" ] || [ -L "$IMAGE" ]; then
+
+    if ! dialog_confirm "The repacked image already exists:\n$IMAGE\n\nIt will be replaced." "Replace" "Exit" 12 70; then
+
+        EXIT_NOTE="Nothing was modified."
+        exit 0
+
+    fi
+
+fi
+
+log_header "IMAGE CREATION AND PARTITIONING"
+
+dialog_show_wait "Creating new image file. Please wait..."
+
+log "Creating new image file with size: $OUTPUT_SIZE bytes"
 # From here on an exit with an error removes the incomplete image (see on_exit)
 IMAGE_IN_PROGRESS="$IMAGE"
 
-log_debug "Executing command: truncate -s $ORIGINAL_SIZE $IMAGE"
-truncate -s "$ORIGINAL_SIZE" "$IMAGE"
+# The file is created from scratch: an old image must not leave its content behind
+log_debug "Executing command: rm -f -- $IMAGE"
+rm -f -- "$IMAGE"
+dialog_assert_exit_status "Error removing the old image file."
+
+log_debug "Executing command: truncate -s $OUTPUT_SIZE $IMAGE"
+truncate -s "$OUTPUT_SIZE" "$IMAGE"
 dialog_assert_exit_status "Error creating the image file."
 log "Image file created successfully"
 
 dialog_show_wait "Creating partition table. Please wait..."
 
-# Cria o particionamento MBR
-log "Creating MBR partition table"
-log_debug "Executing command: parted -s $IMAGE mklabel msdos"
-parted -s "$IMAGE" mklabel msdos
+# MBR partition table, written with fdisk (sectors are exact):
+#   o     - new DOS partition table
+#   n p 1 - partition 1 (BOOT), from P1_START to the sector before P2_START
+#   t c   - type W95 FAT32 (LBA)
+#   a     - boot flag on partition 1
+#   n p 2 - partition 2 (ROOTFS), from P2_START to the end of the image
+#   w     - write and exit
+log "Creating MBR partition table: BOOT from sector $P1_START ($BOOT_SECTORS sectors), ROOTFS from sector $P2_START"
+log_debug "Executing command: fdisk $IMAGE"
+fdisk "$IMAGE" >> "$LOG_FILE" 2>&1 <<FDISK_INPUT
+o
+n
+p
+1
+$P1_START
+$(( P2_START - 1 ))
+t
+c
+a
+n
+p
+2
+$P2_START
+
+w
+FDISK_INPUT
 dialog_assert_exit_status "Error in partitioning system."
-log "MBR partition table created"
 
-# Partição 1: Boot FAT32 (256MB)
-log "Creating partition 1 (BOOT) with size: $BOOT_SIZE"
-log_debug "Executing command: parted -s $IMAGE mkpart primary fat32 1MiB $BOOT_SIZE"
-parted -s "$IMAGE" mkpart primary fat32 1MiB "$BOOT_SIZE"
-dialog_assert_exit_status "Error: cannot format system."
-log "Boot partition created (1MiB - $BOOT_SIZE)"
+# fdisk exits 0 even when it rejects a value and asks again (an out-of-range sector makes it consume
+# the next lines of the input), so the table on the image is compared with the requested one
+LAYOUT=$(LC_ALL=C fdisk -l -o Boot,Start,Sectors,Id "$IMAGE" 2>>"$LOG_FILE" \
+    | awk '/^Boot/ {f=1; next} f && NF {if ($1 == "*") print "*", $2, $3, $4; else print "-", $1, $2, $3}')
 
-log "Setting boot flag on partition 1"
-log_debug "Executing command: parted -s $IMAGE set 1 boot on"
-parted -s "$IMAGE" set 1 boot on
-dialog_assert_exit_status "Error: cannot set boot flag."
-log "Boot flag set on partition 1"
+LAYOUT_PARTS=$(grep -c . <<< "$LAYOUT")
 
-log "Setting LBA flag on partition 1"
-log_debug "Executing command: parted -s $IMAGE set 1 lba on"
-parted -s "$IMAGE" set 1 lba on
-dialog_assert_exit_status "Error: cannot set LBA flag."
-log "LBA flag set on partition 1"
+read -r LAYOUT_P1_BOOT LAYOUT_P1_START LAYOUT_P1_SECTORS LAYOUT_P1_ID <<< "$(sed -n '1p' <<< "$LAYOUT")"
+read -r _ LAYOUT_P2_START _ <<< "$(sed -n '2p' <<< "$LAYOUT")"
 
-log "Creating partition 2 (ROOTFS) from $BOOT_SIZE to 100%"
-log_debug "Executing command: parted -s $IMAGE mkpart primary ext4 $BOOT_SIZE 100%"
-parted -s "$IMAGE" mkpart primary ext4 "$BOOT_SIZE" 100%
-dialog_assert_exit_status "Error: cannot create ext4 partition"
-log "Root partition created ($BOOT_SIZE - 100%)"
+log_debug "Layout check: partitions=$LAYOUT_PARTS | p1: boot=$LAYOUT_P1_BOOT start=$LAYOUT_P1_START (expected $P1_START) sectors=$LAYOUT_P1_SECTORS (expected $BOOT_SECTORS) id=$LAYOUT_P1_ID | p2: start=$LAYOUT_P2_START (expected $P2_START)"
+
+if [ "$LAYOUT_PARTS" -ne 2 ] || [ "$LAYOUT_P1_BOOT" != "*" ] || [ "$LAYOUT_P1_START" != "$P1_START" ] || [ "$LAYOUT_P1_SECTORS" != "$BOOT_SECTORS" ] || [ "$LAYOUT_P1_ID" != "c" ] || [ "$LAYOUT_P2_START" != "$P2_START" ]; then
+
+    dialog_throw_error "Error: the partition table written on the image does not match the requested one.\n\nExpected: BOOT at sector $P1_START ($BOOT_SECTORS sectors) and ROOTFS at sector $P2_START." 13 66
+
+fi
+
+log "Partition table created successfully. New layout:"
+fdisk -l "$IMAGE" >> "$LOG_FILE" 2>&1
+
+log_header "BOOT AREA COPY"
+
+# The area between the partition table and the first partition of the original image can hold a
+# bootloader. It is copied with dd, skipping bytes 440-511 of the first sector (the disk signature and
+# the partition table, which belong to the new image). A GPT table keeps its header in sector 1, which
+# would be corrupted, so nothing is copied for it
+if [ "$SRC_PTTYPE" != "dos" ]; then
+
+    log_warn "The original image has a '${SRC_PTTYPE:-unknown}' partition table: the boot area was not copied"
+
+    dialog_show_warning "The original image has a '${SRC_PTTYPE:-unknown}' partition table, not 'dos'.\n\nThe area before its first partition (where a bootloader can be) was NOT copied. The new image uses a 'dos' table.\n\nTest the image on the device before using it."
+
+elif [ "$SRC_P1_START" -le 1 ]; then
+
+    log "There is nothing between the partition table and the first partition: nothing to copy"
+
+else
+
+    dialog_show_wait "Copying the boot area of the original image. Please wait..."
+
+    log "Copying the boot code (bytes 0-439)"
+    log_debug "Executing command: dd if=$ORIGINAL_IMAGE of=$IMAGE bs=440 count=1 conv=notrunc"
+    dd if="$ORIGINAL_IMAGE" of="$IMAGE" bs=440 count=1 conv=notrunc status=none >> "$LOG_FILE" 2>&1
+    dialog_assert_exit_status "Error: cannot copy the boot code."
+
+    log "Copying sectors 1 to $(( SRC_P1_START - 1 ))"
+    log_debug "Executing command: dd if=$ORIGINAL_IMAGE of=$IMAGE bs=512 skip=1 seek=1 count=$(( SRC_P1_START - 1 )) conv=notrunc"
+    dd if="$ORIGINAL_IMAGE" of="$IMAGE" bs=512 skip=1 seek=1 count=$(( SRC_P1_START - 1 )) conv=notrunc status=none >> "$LOG_FILE" 2>&1
+    dialog_assert_exit_status "Error: cannot copy the boot area."
+
+    log_debug "Executing command: cmp -n 440 $ORIGINAL_IMAGE $IMAGE"
+    cmp -n 440 "$ORIGINAL_IMAGE" "$IMAGE" >> "$LOG_FILE" 2>&1
+    dialog_assert_exit_status "Error: the boot code of the new image differs from the original."
+
+    log_debug "Executing command: cmp -i 512 -n $(( (SRC_P1_START - 1) * 512 )) $ORIGINAL_IMAGE $IMAGE"
+    cmp -i 512 -n $(( (SRC_P1_START - 1) * 512 )) "$ORIGINAL_IMAGE" "$IMAGE" >> "$LOG_FILE" 2>&1
+    dialog_assert_exit_status "Error: the boot area of the new image differs from the original."
+
+    log "Boot area copied and verified ($(( 440 + (SRC_P1_START - 1) * 512 )) bytes)"
+
+fi
 
 log_header "LOOP DEVICE SETUP"
 
-dialog_show_wait "Setting up loop devices. Please wait..."
+dialog_show_wait "Setting up the loop device. Please wait..."
 
 log "Setting up loop device for repacked image"
 log_debug "Executing command: losetup -fP --show $IMAGE"
@@ -903,17 +1359,10 @@ LOOP_TGT=$(losetup -fP --show "$IMAGE" 2>>"$LOG_FILE")
 dialog_assert_exit_status "Error: cannot setup loop device."
 log "Loop device attached: $LOOP_TGT"
 
-# The original image is attached read-only: it must never be modified
-log "Setting up read-only loop device for original image"
-log_debug "Executing command: losetup -r -fP --show $ORIGINAL_IMAGE"
-LOOP_SRC=$(losetup -r -fP --show "$ORIGINAL_IMAGE" 2>>"$LOG_FILE")
-dialog_assert_exit_status "Error: cannot setup loop device for original image."
-log "Loop device attached: $LOOP_SRC"
-
 # Wait for udev to create the partition nodes
 udevadm settle --timeout=30 >> "$LOG_FILE" 2>&1
 
-for PART in "${LOOP_TGT}p1" "${LOOP_TGT}p2" "${LOOP_SRC}p1"; do
+for PART in "${LOOP_TGT}p1" "${LOOP_TGT}p2"; do
 
     if [ ! -b "$PART" ]; then
         dialog_throw_error "Error: partition device $PART was not created."
@@ -931,21 +1380,17 @@ mkfs.vfat -n BOOT "${LOOP_TGT}p1" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot format boot partition."
 log "Boot partition formatted successfully (FAT32, label: BOOT)"
 
-log "Formatting rootfs partition as EXT4"
-log_debug "Executing command: mkfs.ext4 -L ROOTFS ${LOOP_TGT}p2"
-mkfs.ext4 -L ROOTFS "${LOOP_TGT}p2" >> "$LOG_FILE" 2>&1
+# The ext4 features, the block size and the inode size are the ones of the original image: "none"
+# clears the defaults of this PC, and only the features of the original are added back
+log "Formatting rootfs partition as EXT4 with the features of the original image"
+log_debug "Executing command: mkfs.ext4 -O none,$EXT4_FEATURES -b $EXT4_BLOCK_SIZE -I $EXT4_INODE_SIZE -L ROOTFS ${LOOP_TGT}p2"
+mkfs.ext4 -O "none,$EXT4_FEATURES" -b "$EXT4_BLOCK_SIZE" -I "$EXT4_INODE_SIZE" -L ROOTFS "${LOOP_TGT}p2" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot format rootfs partition."
 log "Rootfs partition formatted successfully (EXT4, label: ROOTFS)"
 
 log_header "MOUNT OPERATIONS"
 
 dialog_show_wait "Mounting partitions. Please wait..."
-
-log "Creating mount point directories"
-log_debug "Executing command: mkdir -p $MNT_TGT_BOOT $MNT_TGT_ROOT $MNT_SRC_ROOT"
-mkdir -p "$MNT_TGT_BOOT" "$MNT_TGT_ROOT" "$MNT_SRC_ROOT"
-dialog_assert_exit_status "Error: cannot create working directories."
-log "Mount directories created"
 
 log "Mounting repacked boot partition"
 log_debug "Executing command: mount ${LOOP_TGT}p1 $MNT_TGT_BOOT"
@@ -958,12 +1403,6 @@ log_debug "Executing command: mount ${LOOP_TGT}p2 $MNT_TGT_ROOT"
 mount "${LOOP_TGT}p2" "$MNT_TGT_ROOT" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot mount rootfs partition."
 log "Mounted ${LOOP_TGT}p2 -> $MNT_TGT_ROOT"
-
-log "Mounting original image partition (read-only)"
-log_debug "Executing command: mount -o ro ${LOOP_SRC}p1 $MNT_SRC_ROOT"
-mount -o ro "${LOOP_SRC}p1" "$MNT_SRC_ROOT" >> "$LOG_FILE" 2>&1
-dialog_assert_exit_status "Error: cannot mount original image partition."
-log "Mounted ${LOOP_SRC}p1 -> $MNT_SRC_ROOT"
 
 log_header "FILE COPY OPERATIONS"
 
@@ -986,6 +1425,8 @@ dialog_assert_exit_status "Error: cannot copy rootfs files."
 log "Rootfs files copied successfully"
 
 df -h "$MNT_SRC_ROOT" "$MNT_TGT_BOOT" "$MNT_TGT_ROOT" >> "$LOG_FILE" 2>&1
+
+log_header "UUID RETRIEVAL AND CONFIGURATION"
 
 dialog_show_wait "Configuring boot settings. Please wait..."
 
