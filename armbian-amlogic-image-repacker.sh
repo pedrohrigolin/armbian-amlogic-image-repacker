@@ -779,7 +779,7 @@ read_source_layout() {
     SRC_PTTYPE=$(blkid -o value -s PTTYPE "$ORIGINAL_IMAGE" 2>>"$LOG_FILE")
 
     starts=$(LC_ALL=C fdisk -l -o Start "$ORIGINAL_IMAGE" 2>>"$LOG_FILE" \
-        | awk '/^ *Start/ {f=1; next} f && NF {print $1}' | sort -n)
+        | awk '/^ *Start/ {f=1; next} f && $1 ~ /^[0-9]+$/ {print $1}' | sort -n)
 
     SRC_PARTS=$(grep -c . <<< "$starts")
     SRC_P1_START=$(head -n 1 <<< "$starts")
