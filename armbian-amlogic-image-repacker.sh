@@ -23,7 +23,7 @@ fi
 # Packages (Debian/Ubuntu): ncurses-bin, dialog, dosfstools, e2fsprogs, util-linux, fdisk,
 # diffutils, rsync and udev.
 # ------------------------------------------------------------------------------
-REQUIRED_COMMANDS=(awk blkid clear cmp dialog dumpe2fs fdisk flock losetup mkfs.ext4 mkfs.vfat mount rsync tput udevadm umount)
+REQUIRED_COMMANDS=(awk blkid clear cmp dialog dumpe2fs e2fsck fdisk findmnt flock fsck.vfat losetup mkfs.ext4 mkfs.vfat mount rsync tput udevadm umount)
 
 MISSING_COMMANDS=()
 
@@ -124,11 +124,15 @@ ROOT_HEADROOM_BYTES=$((256 * 1048576))
 WASTE_PER_FILE=2048
 WASTE_PER_DIR=4096
 
+# Scope of the repacker: MBR images with 512-byte sectors, up to 2 TiB (32-bit sector numbers)
+MBR_MAX_BYTES=2199023255552
+
 # Empty destination of the dry-runs
 CHECK_DST_DIR="${WORK_DIR}/dry_run_dst"
 
 # Facts about the original image, filled by the functions of section 7. Empty until then
 SRC_PTTYPE=""
+SRC_PARTS=""
 SRC_P1_START=""
 EXT4_FEATURES=""
 EXT4_BLOCK_SIZE=""
@@ -764,21 +768,40 @@ assert_img_fs() {
 # mounted read-only (MNT_SRC_ROOT).
 # ==============================================================================
 
-# Reads the type of the partition table and the start sector of the first partition of the original
-# image. The lowest start is used in case the table is out of order. The image has no table when
-# fdisk prints no partition.
+# Reads the type of the partition table, the number of partitions and the start sector of the first
+# partition of the original image, and checks that the image is inside the scope of the repacker: an
+# MBR (dos) table with exactly one partition and 512-byte sectors. The lowest start is used in case
+# the table is out of order.
 read_source_layout() {
+
+    local starts
 
     SRC_PTTYPE=$(blkid -o value -s PTTYPE "$ORIGINAL_IMAGE" 2>>"$LOG_FILE")
 
-    SRC_P1_START=$(LC_ALL=C fdisk -l -o Start "$ORIGINAL_IMAGE" 2>>"$LOG_FILE" \
-        | awk '/^ *Start/ {f=1; next} f && NF {print $1}' | sort -n | head -n 1)
+    starts=$(LC_ALL=C fdisk -l -o Start "$ORIGINAL_IMAGE" 2>>"$LOG_FILE" \
+        | awk '/^ *Start/ {f=1; next} f && NF {print $1}' | sort -n)
+
+    SRC_PARTS=$(grep -c . <<< "$starts")
+    SRC_P1_START=$(head -n 1 <<< "$starts")
 
     log_debug "Variable [SRC_PTTYPE] = '${SRC_PTTYPE:-<empty>}'"
+    log_debug "Variable [SRC_PARTS] = '$SRC_PARTS'"
     log_debug "Variable [SRC_P1_START] = '${SRC_P1_START:-<empty>}'"
+
+    if [ "$SRC_PTTYPE" != "dos" ]; then
+        dialog_throw_error "Error: the partition table of the original image is '${SRC_PTTYPE:-none}'.\n\nThis repacker only supports images with an MBR (dos) partition table."
+    fi
+
+    if [ "$SRC_PARTS" -ne 1 ]; then
+        dialog_throw_error "Error: the original image has $SRC_PARTS partitions.\n\nThis repacker expects an image with exactly one partition (ext4, with /boot inside it)."
+    fi
 
     if ! [[ "$SRC_P1_START" =~ ^[0-9]+$ ]]; then
         dialog_throw_error "Error: cannot read the partition table of the original image."
+    fi
+
+    if ! LC_ALL=C fdisk -l "$ORIGINAL_IMAGE" 2>>"$LOG_FILE" | grep -q 'Sector size (logical/physical): 512 bytes / 512 bytes'; then
+        dialog_throw_error "Error: the original image does not use 512-byte sectors.\n\nThis repacker only supports 512-byte sectors."
     fi
 
 }
@@ -903,6 +926,106 @@ measure_root() {
 
 }
 
+# Prints one line per loop device attached to an image file, with the mount points of the loop device
+# and of its partitions.
+# Arguments: $1 - image file.
+list_image_users() {
+
+    local file="$1"
+    local loop
+    local mounted
+
+    while IFS= read -r loop; do
+
+        if [ -z "$loop" ]; then
+            continue
+        fi
+
+        mounted=$(findmnt -rn -o SOURCE,TARGET 2>/dev/null \
+            | awk -v l="$loop" '$1 == l || index($1, l "p") == 1 {print $2}' | paste -sd, -)
+
+        echo "$loop (${mounted:+mounted on $mounted}${mounted:-not mounted})"
+
+    done < <(losetup -j "$file" -n -O NAME 2>/dev/null)
+
+}
+
+# Stops the repacker when an image file is attached to a loop device (and so maybe mounted). The
+# repacker does not detach or unmount anything it did not create: that is left to the user.
+# Arguments: $1 - image file; $2 - what the image is, for the message.
+assert_image_not_in_use() {
+
+    local file="$1"
+    local what="$2"
+    local users
+
+    users=$(list_image_users "$file")
+
+    if [ -n "$users" ]; then
+
+        log_error "$what is in use: $users"
+
+        users=${users//$'\n'/\\n}
+
+        dialog_throw_error "Error: $what is in use:\n\n$users\n\nUnmount it and detach the loop device (umount, then losetup -d) and run the repacker again." 14 70
+
+    fi
+
+}
+
+# Success path only. Flushes everything and unmounts the three mount points WITHOUT the lazy
+# fallback, retrying for a few seconds in case something still holds a mount. If a mount stays, the
+# image may not be clean, so the repacker stops (dialog_throw_error removes the image).
+unmount_checked() {
+
+    local mount_point
+    local attempt
+
+    log "Flushing data to the image (sync)"
+    sync
+
+    for mount_point in "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT"; do
+
+        attempt=1
+
+        while findmnt -rn --mountpoint "$mount_point" > /dev/null 2>&1; do
+
+            log_debug "Executing command: umount $mount_point (attempt $attempt)"
+
+            if umount "$mount_point" >> "$LOG_FILE" 2>&1; then
+                break
+            fi
+
+            if [ "$attempt" -ge 5 ]; then
+                dialog_throw_error "Error: cannot unmount $mount_point.\n\nThe image was not finished cleanly, so it will be removed."
+            fi
+
+            attempt=$((attempt + 1))
+            sleep 1
+
+        done
+
+    done
+
+    log "All mount points were unmounted"
+
+}
+
+# Read-only check of the two filesystems of the finished image. Nothing is mounted at this point.
+verify_new_filesystems() {
+
+    log "Checking the BOOT filesystem (fsck.vfat -n)"
+    fsck.vfat -n "${LOOP_TGT}p1" >> "$LOG_FILE" 2>&1
+    dialog_assert_exit_status "Error: the check of the BOOT filesystem found problems.\n\nThe image will be removed. See the log for details."
+
+    log "Checking the ROOTFS filesystem (e2fsck -fn)"
+    e2fsck -fn "${LOOP_TGT}p2" >> "$LOG_FILE" 2>&1
+    dialog_assert_exit_status "Error: the check of the ROOTFS filesystem found problems.\n\nThe image will be removed. See the log for details."
+
+    log "Both filesystems are clean"
+
+}
+
 # Prints the usable bytes of a BOOT partition.
 # Arguments: $1 - size of the partition in MiB.
 boot_usable_bytes() {
@@ -998,10 +1121,10 @@ while IFS= read -r -d $'\0' file; do
     FILENAME=$(basename "$file")
     log_debug "Found image file: $FILENAME"
 
-    # Tag: filename | Description: size or path
-    OPTIONS+=("$FILENAME" "Image file")
+    # Tag: filename | Description: size of the file
+    OPTIONS+=("$FILENAME" "$(fmt_bytes "$(stat -c%s "$file")")")
 
-done < <(find "$ORIGINAL_IMAGES_DIR" -maxdepth 1 -name "*.img" -print0)
+done < <(find "$ORIGINAL_IMAGES_DIR" -maxdepth 1 -name "*.img" -print0 | sort -z)
 
 log_debug "Variable [IMAGES_FOUND] = '$((${#OPTIONS[@]}/2))'"
 if [ ${#OPTIONS[@]} -gt 0 ]; then
@@ -1052,6 +1175,12 @@ log_header "IMAGE VALIDATION"
 
 dialog_show_wait "Validating image file. Please wait..."
 
+if [ ! -f "$ORIGINAL_IMAGE" ] || [ ! -r "$ORIGINAL_IMAGE" ]; then
+    dialog_throw_error "Error: $IMAGE_NAME is not a readable file."
+fi
+
+assert_image_not_in_use "$ORIGINAL_IMAGE" "The original image"
+
 assert_img_fs "$ORIGINAL_IMAGE" "ext4"
 
 log_header "SOURCE IMAGE ANALYSIS"
@@ -1085,6 +1214,15 @@ dialog_assert_exit_status "Error: cannot mount the original image partition read
 log "Mounted ${LOOP_SRC}p1 -> $MNT_SRC_ROOT"
 
 read_source_layout
+
+# The files the repacker has to rewrite: failing now costs seconds, failing later costs the whole copy
+if [ ! -f "$MNT_SRC_ROOT/boot/armbianEnv.txt" ]; then
+    dialog_throw_error "Error: the original image has no /boot/armbianEnv.txt.\n\nIt does not look like an Armbian image for Amlogic devices."
+fi
+
+if [ ! -f "$MNT_SRC_ROOT/etc/fstab" ]; then
+    dialog_throw_error "Error: the original image has no /etc/fstab."
+fi
 
 read_ext4_traits
 
@@ -1195,6 +1333,12 @@ if [ "$ROOT_NEED_BYTES" -gt "$ROOT_USABLE" ]; then
 
     log_warn "The root filesystem does not fit in an image of $OUTPUT_SIZE bytes: it needs $NEW_SIZE bytes"
 
+    if [ "$NEW_SIZE" -gt "$MBR_MAX_BYTES" ]; then
+
+        dialog_throw_error "The root filesystem needs an image of $(fmt_bytes "$NEW_SIZE"), more than the 2 TiB that an MBR partition table can address.\n\nReduce the size of the original image and run the repacker again." 13 66
+
+    fi
+
     if dialog_confirm "The root filesystem does not fit in an image of the same size as the original.\n\nOriginal image:  $(fmt_bytes "$ORIGINAL_SIZE")\nNew image:       $(fmt_bytes "$NEW_SIZE")\n\nThe new size holds the files, the BOOT partition and at least $((ROOT_HEADROOM_BYTES / 1048576)) MiB of free space.\n\nIncrease the size of the image?" "Increase" "Exit" 16 70; then
 
         OUTPUT_SIZE="$NEW_SIZE"
@@ -1207,6 +1351,12 @@ if [ "$ROOT_NEED_BYTES" -gt "$ROOT_USABLE" ]; then
         exit 0
 
     fi
+
+fi
+
+if [ "$OUTPUT_SIZE" -gt "$MBR_MAX_BYTES" ]; then
+
+    dialog_throw_error "The new image would have $(fmt_bytes "$OUTPUT_SIZE"), more than the 2 TiB that an MBR partition table can address.\n\nReduce the size of the original image and run the repacker again." 13 66
 
 fi
 
@@ -1228,6 +1378,12 @@ if [[ "$HOST_FREE" =~ ^[0-9]+$ ]] && [ "$OUTPUT_SIZE" -gt $(( HOST_FREE + OLD_IM
 fi
 
 if [ -e "$IMAGE" ] || [ -L "$IMAGE" ]; then
+
+    if [ "$ORIGINAL_IMAGE" -ef "$IMAGE" ]; then
+        dialog_throw_error "Error: the repacked image would replace the original image itself."
+    fi
+
+    assert_image_not_in_use "$IMAGE" "The repacked image"
 
     if ! dialog_confirm "The repacked image already exists:\n$IMAGE\n\nIt will be replaced." "Replace" "Exit" 12 70; then
 
@@ -1311,15 +1467,8 @@ log_header "BOOT AREA COPY"
 
 # The area between the partition table and the first partition of the original image can hold a
 # bootloader. It is copied with dd, skipping bytes 440-511 of the first sector (the disk signature and
-# the partition table, which belong to the new image). A GPT table keeps its header in sector 1, which
-# would be corrupted, so nothing is copied for it
-if [ "$SRC_PTTYPE" != "dos" ]; then
-
-    log_warn "The original image has a '${SRC_PTTYPE:-unknown}' partition table: the boot area was not copied"
-
-    dialog_show_warning "The original image has a '${SRC_PTTYPE:-unknown}' partition table, not 'dos'.\n\nThe area before its first partition (where a bootloader can be) was NOT copied. The new image uses a 'dos' table.\n\nTest the image on the device before using it."
-
-elif [ "$SRC_P1_START" -le 1 ]; then
+# the partition table, which belong to the new image)
+if [ "$SRC_P1_START" -le 1 ]; then
 
     log "There is nothing between the partition table and the first partition: nothing to copy"
 
@@ -1505,12 +1654,25 @@ cat "$FSTAB_FILE" >> "$LOG_FILE"
 
 log_header "FINAL CLEANUP AND COMPLETION"
 
-dialog_show_wait "Finalizing and cleaning up. Please wait..."
+dialog_show_wait "Flushing data and unmounting. Please wait..."
+
+unmount_checked
+
+dialog_show_wait "Checking the filesystems of the new image. Please wait..."
+
+verify_new_filesystems
 
 cleanup_mounts
 
 # The image is complete: from here on an exit does not remove it
 IMAGE_IN_PROGRESS=""
+
+# The repacker runs as root: the image and the log go back to the user who ran sudo
+if [[ "${SUDO_UID:-}" =~ ^[0-9]+$ ]] && [[ "${SUDO_GID:-}" =~ ^[0-9]+$ ]] && [ "$SUDO_UID" -ne 0 ]; then
+
+    chown "$SUDO_UID:$SUDO_GID" "$IMAGE" "$LOG_FILE" 2>>"$LOG_FILE" || log_warn "Could not change the owner of the image and of the log."
+
+fi
 
 log "Image repacking completed successfully!"
 log_debug "Variable [OUTPUT_IMAGE] = '$IMAGE'"
