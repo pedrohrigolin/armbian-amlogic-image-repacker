@@ -127,6 +127,10 @@ WASTE_PER_DIR=4096
 # Scope of the repacker: MBR images with 512-byte sectors, up to 2 TiB (32-bit sector numbers)
 MBR_MAX_BYTES=2199023255552
 
+# Default labels of the two partitions (the user can change them before the image is made)
+DEFAULT_BOOT_LABEL="BOOT"
+DEFAULT_ROOT_LABEL="ROOTFS"
+
 # Empty destination of the dry-runs
 CHECK_DST_DIR="${WORK_DIR}/dry_run_dst"
 
@@ -140,6 +144,12 @@ EXT4_INODE_SIZE=""
 BOOT_USED_BYTES=""
 ROOT_USED_BYTES=""
 ROOT_NEED_BYTES=""
+
+# Choices of the user and their checks, filled by the functions of section 8
+BOOT_LABEL=""
+ROOT_LABEL=""
+REPLACE_EXISTING=0
+NAME_ERROR=""
 
 # ------------------------------------------------------------------------------
 # DIALOG THEME (Rosé Pine)
@@ -167,6 +177,7 @@ item_selected_color = (WHITE,MAGENTA,ON)"
 #   2. Formatting helpers           5. Dialog helpers
 #   3. Terminal and dialog size     6. Image validation
 #                                   7. Image guards, source analysis and space check
+#                                   8. Output name, labels and review
 # ==============================================================================
 
 # ==============================================================================
@@ -719,6 +730,46 @@ dialog_confirm() {
 
 }
 
+# Like dialog_confirm, with a middle button. Returns 0 for the first button, 2 for the middle one, and
+# 1 for the last one or for Esc.
+# Arguments: $1 - message text; $2, $3, $4 - labels of the first, middle and last buttons;
+# $5 - height (optional); $6 - width (optional).
+dialog_confirm_extra() {
+
+    local message="$1"
+    local first_label="$2"
+    local middle_label="$3"
+    local last_label="$4"
+    local height="${5:-$DIALOG_CONFIRM_HEIGHT}"
+    local width="${6:-$DIALOG_CONFIRM_WIDTH}"
+    local status
+
+    log "Question shown to the user: $message"
+
+    dialog_size "$height" "$width"
+
+    dialog --backtitle "$BACKTITLE" \
+           --title "Confirm" \
+           --yes-label "$first_label" \
+           --extra-button --extra-label "$middle_label" \
+           --no-label "$last_label" \
+           --yesno "\n$message" \
+           "${DIALOG_SIZE[@]}"
+
+    status=$?
+
+    log "Answer: dialog exit status $status ($first_label=0, $middle_label=3, $last_label=1)"
+
+    if [ "$status" -eq 0 ]; then
+        return 0
+    elif [ "$status" -eq 3 ]; then
+        return 2
+    fi
+
+    return 1
+
+}
+
 # ==============================================================================
 # 6. IMAGE VALIDATION
 # ==============================================================================
@@ -1236,6 +1287,352 @@ boot_fits() {
 }
 
 # ==============================================================================
+# 8. OUTPUT NAME, LABELS AND REVIEW
+# The questions that shape the new image. Each one is asked in a loop: an invalid answer shows what is
+# wrong and asks again, it never ends the repacker. Cancel ends it, like the other menus.
+# ==============================================================================
+
+# Prints a string without the spaces at its start and at its end.
+# Arguments: $1 - the string.
+trim_spaces() {
+
+    local text="$1"
+
+    text="${text#"${text%%[![:space:]]*}"}"
+    text="${text%"${text##*[![:space:]]}"}"
+
+    echo "$text"
+
+}
+
+# Return 0 when the text is a valid label of the BOOT partition (FAT32: 11 characters at most) or of
+# the ROOTFS partition (ext4: 16 bytes at most). Only letters, digits, _ and - are accepted: they work in
+# both filesystems (mkfs.vfat rejects many other characters and mke2fs truncates long labels).
+# Arguments: $1 - the label.
+valid_boot_label() {
+
+    local LC_ALL=C
+
+    [[ "$1" =~ ^[A-Za-z0-9_-]{1,11}$ ]]
+
+}
+
+valid_root_label() {
+
+    local LC_ALL=C
+
+    [[ "$1" =~ ^[A-Za-z0-9_-]{1,16}$ ]]
+
+}
+
+# Asks for the labels of the two partitions. Sets BOOT_LABEL and ROOT_LABEL, in the case the user
+# typed (Armbian itself uses lowercase labels). Reset puts the defaults back in the fields. Cancel
+# ends the repacker.
+ask_labels() {
+
+    local boot="$DEFAULT_BOOT_LABEL"
+    local root="$DEFAULT_ROOT_LABEL"
+    local values
+    local status
+    local error
+    local -a fields
+
+    while true; do
+
+        dialog_size 16 70 2
+
+        values=$(dialog --backtitle "$BACKTITLE" \
+            --title "Partition Labels" \
+            --ok-label "Accept" \
+            --extra-button --extra-label "Reset" \
+            --cancel-label "Cancel" \
+            --form "\nLabels of the two partitions. Use letters, digits, _ and - only.\n\nBOOT: up to 11 characters.\nROOTFS: up to 16 characters.\n\nEdit with Backspace/Delete. Reset goes back to $DEFAULT_BOOT_LABEL and $DEFAULT_ROOT_LABEL." \
+            "${DIALOG_SIZE[@]}" \
+            "BOOT label:" 1 1 "$boot" 1 16 12 11 \
+            "ROOTFS label:" 2 1 "$root" 2 16 17 16 \
+            3>&1 1>&2 2>&3)
+
+        status=$?
+
+        log_debug "Variable [LABELS_DIALOG_EXIT_STATUS] = '$status'"
+
+        if [ "$status" -eq 3 ]; then
+
+            log "Labels reset to the defaults"
+
+            boot="$DEFAULT_BOOT_LABEL"
+            root="$DEFAULT_ROOT_LABEL"
+
+            continue
+
+        fi
+
+        if [ "$status" -ne 0 ]; then
+
+            log_warn "User cancelled the labels selection"
+            echo "Selection cancelled."
+            exit 0
+
+        fi
+
+        mapfile -t fields <<< "$values"
+
+        boot=$(trim_spaces "${fields[0]:-}")
+        root=$(trim_spaces "${fields[1]:-}")
+
+        error=""
+
+        if ! valid_boot_label "$boot"; then
+            error="BOOT label: 1 to 11 characters, only letters, digits, _ and -."
+        elif ! valid_root_label "$root"; then
+            error="ROOTFS label: 1 to 16 characters, only letters, digits, _ and -."
+        fi
+
+        if [ -n "$error" ]; then
+
+            log_warn "Invalid labels (BOOT='$boot' ROOTFS='$root'): $error"
+
+            dialog_show_warning "$error\n\nPlease correct it."
+
+            continue
+
+        fi
+
+        BOOT_LABEL="$boot"
+        ROOT_LABEL="$root"
+
+        log "Labels chosen: BOOT='$BOOT_LABEL' ROOTFS='$ROOT_LABEL'"
+
+        return 0
+
+    done
+
+}
+
+# Prints the first free name for the new image when the default one is taken:
+# repacked_<name>_2.img, then _3, and so on.
+suggest_output_name() {
+
+    local base="${IMAGE_NAME%.img}"
+    local number=2
+    local name="repacked_${base}_${number}.img"
+
+    while [ -e "$REPACKED_IMAGES_DIR/$name" ] || [ -L "$REPACKED_IMAGES_DIR/$name" ]; do
+
+        number=$((number + 1))
+        name="repacked_${base}_${number}.img"
+
+    done
+
+    echo "$name"
+
+}
+
+# Checks the name of the new image file. Sets NAME_ERROR to the reason when it is not valid.
+# Arguments: $1 - the file name (with .img).
+validate_output_name() {
+
+    local name="$1"
+    local bytes
+
+    NAME_ERROR=""
+
+    bytes=$(printf '%s' "$name" | wc -c)
+
+    if [ "$name" = ".img" ]; then
+        NAME_ERROR="The name is empty."
+    elif [ "$bytes" -gt 255 ]; then
+        NAME_ERROR="The name is too long (255 bytes at most)."
+    elif [[ "$name" == */* ]] || [[ "$name" == *\\* ]]; then
+        NAME_ERROR="The name cannot contain / or \\."
+    elif [[ "$name" =~ [[:cntrl:]] ]]; then
+        NAME_ERROR="The name cannot contain control characters."
+    elif [[ "$name" == .* ]] || [[ "$name" == -* ]]; then
+        NAME_ERROR="The name cannot start with . or -."
+    elif [ -e "$REPACKED_IMAGES_DIR/$name" ] || [ -L "$REPACKED_IMAGES_DIR/$name" ]; then
+        NAME_ERROR="A file with this name already exists in the repacked images folder."
+    fi
+
+    [ -z "$NAME_ERROR" ]
+
+}
+
+# Asks for the name of the new image. Sets IMAGE. Reset puts the suggested name back in the field.
+# Returns 0 when a name was accepted and 1 when the user cancelled.
+ask_output_name() {
+
+    local suggested
+    local name
+    local text
+    local status
+
+    suggested=$(suggest_output_name)
+    name="$suggested"
+
+    while true; do
+
+        dialog_size 13 76
+
+        text=$(dialog --backtitle "$BACKTITLE" \
+            --title "Name of the New Image" \
+            --ok-label "Accept" \
+            --extra-button --extra-label "Reset" \
+            --cancel-label "Cancel" \
+            --inputbox "\nName of the new image file (it is created in the repacked images folder, and .img is added when missing).\n\nReset goes back to the suggested name." \
+            "${DIALOG_SIZE[@]}" "$name" \
+            3>&1 1>&2 2>&3)
+
+        status=$?
+
+        log_debug "Variable [NAME_DIALOG_EXIT_STATUS] = '$status'"
+
+        if [ "$status" -eq 3 ]; then
+
+            log "Name reset to the suggested one: $suggested"
+
+            name="$suggested"
+
+            continue
+
+        fi
+
+        if [ "$status" -ne 0 ]; then
+
+            log "The user cancelled the new name"
+
+            return 1
+
+        fi
+
+        name=$(trim_spaces "$text")
+
+        # The extension is .img in lowercase: a missing one is added and .IMG or .Img is normalized
+        if [[ "${name,,}" == *.img ]]; then
+            name="${name%.*}.img"
+        else
+            name="${name}.img"
+        fi
+
+        if ! validate_output_name "$name"; then
+
+            log_warn "Invalid name '$name': $NAME_ERROR"
+
+            dialog_show_warning "$NAME_ERROR\n\nPlease choose another name."
+
+            # What was typed stays in the field, without the .img that was added
+            name=$(trim_spaces "$text")
+
+            continue
+
+        fi
+
+        IMAGE="$REPACKED_IMAGES_DIR/$name"
+
+        log "New image name: $name"
+
+        return 0
+
+    done
+
+}
+
+# Settles what happens when the new image already exists: replace it (after making sure it is free) or
+# use another name. The file that is the original image itself, or a directory, cannot be replaced.
+# Sets IMAGE and REPLACE_EXISTING. Exit ends the repacker with status 0.
+resolve_output_image() {
+
+    local reason
+    local answer
+
+    REPLACE_EXISTING=0
+
+    while [ -e "$IMAGE" ] || [ -L "$IMAGE" ]; do
+
+        reason=""
+
+        if [ -d "$IMAGE" ]; then
+            reason="is a directory"
+        elif [ "$ORIGINAL_IMAGE" -ef "$IMAGE" ]; then
+            reason="is the original image itself"
+        fi
+
+        if [ -n "$reason" ]; then
+
+            if ! dialog_confirm "This name cannot be used:\n$IMAGE\n\nIt $reason, so it cannot be replaced.\n\nChoose another name?" "Rename" "Exit" 13 76; then
+
+                EXIT_NOTE="Nothing was modified."
+                exit 0
+
+            fi
+
+            # Cancelling the name dialog asks the question again
+            ask_output_name
+
+            continue
+
+        fi
+
+        dialog_confirm_extra "The repacked image already exists:\n$IMAGE" "Replace" "Rename" "Exit" 12 76
+        answer=$?
+
+        case "$answer" in
+
+            0)
+                ensure_image_free "$IMAGE" "The repacked image"
+                REPLACE_EXISTING=1
+                log "The existing image will be replaced"
+                return 0
+                ;;
+
+            2)
+                # Cancelling the name dialog asks the question again
+                ask_output_name
+                ;;
+
+            *)
+                EXIT_NOTE="Nothing was modified."
+                exit 0
+                ;;
+
+        esac
+
+    done
+
+}
+
+# The last dialog, with everything that was chosen. Nothing is created before the user starts it.
+show_review() {
+
+    local root_size
+    local file_note="a new file"
+    local size_note=""
+    local text
+
+    root_size=$(( OUTPUT_SIZE - P2_START * 512 ))
+
+    if [ "$REPLACE_EXISTING" -eq 1 ]; then
+        file_note="REPLACES the existing file"
+    fi
+
+    if [ "$OUTPUT_SIZE" -gt "$ORIGINAL_SIZE" ]; then
+        size_note=" (original: $(fmt_bytes "$ORIGINAL_SIZE"))"
+    fi
+
+    text="Original image:\n  $IMAGE_NAME\nNew image:\n  $(basename "$IMAGE")\n  size $(fmt_bytes "$OUTPUT_SIZE")$size_note - $file_note\n\nBOOT    FAT32  ${BOOT_MIB} MiB  label $BOOT_LABEL  (files: $(fmt_bytes "$BOOT_USED_BYTES"))\nROOTFS  ext4   $(fmt_bytes "$root_size")  label $ROOT_LABEL  (data: $(fmt_bytes "$ROOT_USED_BYTES"))"
+
+    log "Review: original=$IMAGE_NAME new=$IMAGE size=$OUTPUT_SIZE boot=${BOOT_MIB}MiB/$BOOT_LABEL rootfs=${root_size}B/$ROOT_LABEL replace=$REPLACE_EXISTING"
+
+    if ! dialog_confirm "$text" "Start" "Exit" 18 78; then
+
+        log "Cancelled by the user at the review"
+        EXIT_NOTE="Nothing was modified."
+        exit 0
+
+    fi
+
+}
+
+# ==============================================================================
 # MAIN FLOW
 # From here on the script runs: only the functions above are used.
 # ==============================================================================
@@ -1503,6 +1900,13 @@ if ! boot_fits "$BOOT_MIB"; then
 
 fi
 
+log_header "PARTITION LABELS"
+
+BOOT_LABEL="$DEFAULT_BOOT_LABEL"
+ROOT_LABEL="$DEFAULT_ROOT_LABEL"
+
+ask_labels
+
 log_header "IMAGE LAYOUT AND SIZE"
 
 IMAGE="$REPACKED_IMAGES_DIR/repacked_$IMAGE_NAME"
@@ -1578,12 +1982,15 @@ if [ "$HOST_FS" = "msdos" ] && [ "$OUTPUT_SIZE" -ge 4294967296 ]; then
 
 fi
 
+# The name of the new image: an existing file can be replaced, or another name is used
+resolve_output_image
+
 # The space of the PC where the image is written: the file is sparse at first, and a disk that is too
-# small would only fail in the middle of the copy. The old image, if any, is replaced and frees its space
+# small would only fail in the middle of the copy. The old image, if it is replaced, frees its space
 HOST_FREE=$(df -B1 --output=avail "$REPACKED_IMAGES_DIR" 2>>"$LOG_FILE" | tail -n 1 | tr -dc '0-9')
 OLD_IMAGE_SIZE=0
 
-if [ -f "$IMAGE" ]; then
+if [ "$REPLACE_EXISTING" -eq 1 ] && [ -f "$IMAGE" ]; then
     OLD_IMAGE_SIZE=$(stat -c%s "$IMAGE")
 fi
 
@@ -1595,26 +2002,7 @@ if [[ "$HOST_FREE" =~ ^[0-9]+$ ]] && [ "$OUTPUT_SIZE" -gt $(( HOST_FREE + OLD_IM
 
 fi
 
-if [ -e "$IMAGE" ] || [ -L "$IMAGE" ]; then
-
-    if [ -d "$IMAGE" ]; then
-        dialog_throw_error "Error: $IMAGE is a directory."
-    fi
-
-    if [ "$ORIGINAL_IMAGE" -ef "$IMAGE" ]; then
-        dialog_throw_error "Error: the repacked image would replace the original image itself."
-    fi
-
-    ensure_image_free "$IMAGE" "The repacked image"
-
-    if ! dialog_confirm "The repacked image already exists:\n$IMAGE\n\nIt will be replaced." "Replace" "Exit" 12 70; then
-
-        EXIT_NOTE="Nothing was modified."
-        exit 0
-
-    fi
-
-fi
+show_review
 
 log_header "IMAGE CREATION AND PARTITIONING"
 
@@ -1746,18 +2134,18 @@ log_header "FILESYSTEM FORMATTING"
 dialog_show_wait "Formatting partitions. Please wait..."
 
 log "Formatting boot partition as FAT32"
-log_debug "Executing command: mkfs.vfat -n BOOT ${LOOP_TGT}p1"
-mkfs.vfat -n BOOT "${LOOP_TGT}p1" >> "$LOG_FILE" 2>&1
+log_debug "Executing command: mkfs.vfat -n $BOOT_LABEL ${LOOP_TGT}p1"
+mkfs.vfat -n "$BOOT_LABEL" "${LOOP_TGT}p1" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot format boot partition."
-log "Boot partition formatted successfully (FAT32, label: BOOT)"
+log "Boot partition formatted successfully (FAT32, label: $BOOT_LABEL)"
 
 # The ext4 features, the block size and the inode size are the ones of the original image: "none"
 # clears the defaults of this PC, and only the features of the original are added back
 log "Formatting rootfs partition as EXT4 with the features of the original image"
-log_debug "Executing command: mkfs.ext4 -O none,$EXT4_FEATURES -b $EXT4_BLOCK_SIZE -I $EXT4_INODE_SIZE -L ROOTFS ${LOOP_TGT}p2"
-mkfs.ext4 -O "none,$EXT4_FEATURES" -b "$EXT4_BLOCK_SIZE" -I "$EXT4_INODE_SIZE" -L ROOTFS "${LOOP_TGT}p2" >> "$LOG_FILE" 2>&1
+log_debug "Executing command: mkfs.ext4 -O none,$EXT4_FEATURES -b $EXT4_BLOCK_SIZE -I $EXT4_INODE_SIZE -L $ROOT_LABEL ${LOOP_TGT}p2"
+mkfs.ext4 -O "none,$EXT4_FEATURES" -b "$EXT4_BLOCK_SIZE" -I "$EXT4_INODE_SIZE" -L "$ROOT_LABEL" "${LOOP_TGT}p2" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot format rootfs partition."
-log "Rootfs partition formatted successfully (EXT4, label: ROOTFS)"
+log "Rootfs partition formatted successfully (EXT4, label: $ROOT_LABEL)"
 
 log_header "MOUNT OPERATIONS"
 
