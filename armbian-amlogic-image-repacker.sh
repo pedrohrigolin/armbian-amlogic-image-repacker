@@ -166,7 +166,7 @@ item_selected_color = (WHITE,MAGENTA,ON)"
 #   1. Logging                      4. Exit handling
 #   2. Formatting helpers           5. Dialog helpers
 #   3. Terminal and dialog size     6. Image validation
-#                                   7. Source analysis and space check
+#                                   7. Image guards, source analysis and space check
 # ==============================================================================
 
 # ==============================================================================
@@ -761,7 +761,7 @@ assert_img_fs() {
 }
 
 # ==============================================================================
-# 7. SOURCE ANALYSIS AND SPACE CHECK
+# 7. IMAGE GUARDS, SOURCE ANALYSIS AND SPACE CHECK
 # Read the facts of the original image and measure what has to be copied. They set the globals
 # declared at the top (SRC_*, EXT4_*, *_BYTES) and are called outside $( ), so that an error ends
 # the repacker through dialog_throw_error. They need the original image attached (LOOP_SRC) and
@@ -816,6 +816,12 @@ read_ext4_traits() {
     local info
 
     info=$(LC_ALL=C dumpe2fs -h "${LOOP_SRC}p1" 2>>"$LOG_FILE")
+
+    # The original image is attached read-only, so a journal that needs recovery cannot be replayed and
+    # the read-only mount fails with a message that says nothing about the cause
+    if sed -n 's/^Filesystem features:[[:space:]]*//p' <<< "$info" | tr ' ' '\n' | grep -qx 'needs_recovery'; then
+        dialog_throw_error "Error: the filesystem of the original image was not cleanly unmounted (it needs journal recovery).\n\nThe repacker reads the image read-only and cannot recover it. Attach a COPY of the image (losetup -fP --show), run e2fsck -fp on its partition, detach it and try again." 15 70
+    fi
 
     EXT4_FEATURES=$(sed -n 's/^Filesystem features:[[:space:]]*//p' <<< "$info" \
         | tr ' ' '\n' | grep -vxE 'needs_recovery|orphan_present|journal_dev|recover|' | paste -sd,)
@@ -926,88 +932,275 @@ measure_root() {
 
 }
 
-# Prints one line per loop device attached to an image file, with the mount points of the loop device
-# and of its partitions.
-# Arguments: $1 - image file.
-list_image_users() {
+# Prints one "<mountpoint length>\t<device>\t<mountpoint>" line for every mount of the given loop
+# devices and of their partitions, deepest mountpoint first so that nested mounts are released in the
+# right order. A device mounted in N places yields N lines. Prints nothing when none is mounted.
+# Arguments: the loop devices.
+list_loop_mounts() {
 
-    local file="$1"
     local loop
-    local mounted
+    local dev
+    local mp
 
-    while IFS= read -r loop; do
+    for loop in "$@"; do
 
-        if [ -z "$loop" ]; then
-            continue
-        fi
+        findmnt -rn -o SOURCE,TARGET 2>/dev/null \
+            | awk -v l="$loop" '$1 == l || index($1, l "p") == 1 {print $1, $2}'
 
-        mounted=$(findmnt -rn -o SOURCE,TARGET 2>/dev/null \
-            | awk -v l="$loop" '$1 == l || index($1, l "p") == 1 {print $2}' | paste -sd, -)
+    done | while read -r dev mp; do
 
-        echo "$loop (${mounted:+mounted on $mounted}${mounted:-not mounted})"
+        # findmnt -r escapes spaces and other characters of the mount point as \xNN
+        mp=$(printf '%b' "$mp")
 
-    done < <(losetup -j "$file" -n -O NAME 2>/dev/null)
+        printf '%s\t%s\t%s\n' "${#mp}" "$dev" "$mp"
+
+    done | sort -t $'\t' -k1,1nr
 
 }
 
-# Stops the repacker when an image file is attached to a loop device (and so maybe mounted). The
-# repacker does not detach or unmount anything it did not create: that is left to the user.
-# Arguments: $1 - image file; $2 - what the image is, for the message.
-assert_image_not_in_use() {
+# Prints the processes that use a mount point (as current directory, executable, open file or
+# mapped file), one "<pid> (<name>)" per line.
+# Arguments: $1 - mount point.
+list_mount_holders() {
+
+    local mp="$1"
+    local p
+
+    for p in /proc/[0-9]*; do
+
+        if { readlink "$p/cwd" "$p/exe" "$p"/fd/* 2>/dev/null
+             awk '{ $1 = $2 = $3 = $4 = $5 = ""; sub(/^ +/, ""); print }' "$p/maps" 2>/dev/null
+           } | awk -v m="$mp" 'index($0, m "/") == 1 || $0 == m { found = 1; exit } END { exit !found }'; then
+
+            printf '%s (%s)\n' "${p#/proc/}" "$(cat "$p/comm" 2>/dev/null)"
+
+        fi
+
+    done
+
+}
+
+# Unmounts a mount point. Never lazy or forced: that would leave the image busy and bring back the
+# late failures. Sets RELEASE_ERR to the error output and returns the exit code of umount.
+# Arguments: $1 - mount point.
+release_mount() {
+
+    RELEASE_ERR=$(LC_ALL=C umount "$1" 2>&1)
+
+}
+
+# Makes sure an image file is not attached to a loop device, and so not mounted. If it is, asks whether
+# to release it: every mount is unmounted (never lazy or forced) and the loop devices are detached. A
+# busy mount shows which processes hold it and lets the user close them and retry. The repacker never
+# works on an image that is not free: when it cannot be freed, it stops and the user does it.
+# The user choosing "Exit" ends the repacker with status 0.
+# Arguments: $1 - image file; $2 - what the image is, for the messages.
+ensure_image_free() {
 
     local file="$1"
     local what="$2"
-    local users
+    local pass
+    local loop
+    local entries
+    local line
+    local dev
+    local mp
+    local list
+    local count
+    local holders
+    local -a loop_list
+    local -a mount_lines
 
-    users=$(list_image_users "$file")
+    for ((pass = 1; pass <= 20; pass++)); do
 
-    if [ -n "$users" ]; then
+        mapfile -t loop_list < <(losetup -j "$file" -n -O NAME 2>/dev/null | sed '/^$/d')
 
-        log_error "$what is in use: $users"
+        if [ "${#loop_list[@]}" -eq 0 ]; then
+            log "$what is not attached to any loop device."
+            return 0
+        fi
 
-        users=${users//$'\n'/\\n}
+        entries=$(list_loop_mounts "${loop_list[@]}")
 
-        dialog_throw_error "Error: $what is in use:\n\n$users\n\nUnmount it and detach the loop device (umount, then losetup -d) and run the repacker again." 14 70
+        if [ "$pass" -eq 1 ]; then
 
-    fi
+            # The dialog shows at most 12 entries (it must fit the screen); the log gets all of them
+            list=""
+            count=0
 
-}
+            log_warn "$what is in use: ${#loop_list[@]} loop device(s) attached"
 
-# Success path only. Flushes everything and unmounts the three mount points WITHOUT the lazy
-# fallback, retrying for a few seconds in case something still holds a mount. If a mount stays, the
-# image may not be clean, so the repacker stops (dialog_throw_error removes the image).
-unmount_checked() {
+            for loop in "${loop_list[@]}"; do
 
-    local mount_point
-    local attempt
+                log_warn "  attached: $loop"
 
-    log "Flushing data to the image (sync)"
-    sync
+                count=$((count + 1))
 
-    for mount_point in "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT"; do
+                if [ "$count" -le 12 ]; then
+                    list+="\n  $loop  (attached)"
+                fi
 
-        attempt=1
+            done
 
-        while findmnt -rn --mountpoint "$mount_point" > /dev/null 2>&1; do
+            if [ -n "$entries" ]; then
 
-            log_debug "Executing command: umount $mount_point (attempt $attempt)"
+                mapfile -t mount_lines <<< "$entries"
 
-            if umount "$mount_point" >> "$LOG_FILE" 2>&1; then
-                break
+                for line in "${mount_lines[@]}"; do
+
+                    IFS=$'\t' read -r _ dev mp <<< "$line"
+
+                    log_warn "  $dev -> $mp"
+
+                    count=$((count + 1))
+
+                    if [ "$count" -le 12 ]; then
+                        list+="\n  $dev  ->  $mp"
+                    fi
+
+                done
+
             fi
 
-            if [ "$attempt" -ge 5 ]; then
-                dialog_throw_error "Error: cannot unmount $mount_point.\n\nThe image was not finished cleanly, so it will be removed."
+            if [ "$count" -gt 12 ]; then
+                list+="\n  ... and $((count - 12)) more"
             fi
 
-            attempt=$((attempt + 1))
-            sleep 1
+            if ! dialog_confirm "$what is in use:\n$list\n\nThe repacker needs it free.\nUnmount and detach it now?" "Unmount" "Exit" 20 70; then
+
+                log "Cancelled by the user: $what is in use."
+                EXIT_NOTE="Nothing was modified."
+                exit 0
+
+            fi
+
+        fi
+
+        if [ -n "$entries" ]; then
+
+            mapfile -t mount_lines <<< "$entries"
+
+            for line in "${mount_lines[@]}"; do
+
+                IFS=$'\t' read -r _ dev mp <<< "$line"
+
+                while true; do
+
+                    log "Trying to unmount $mp"
+
+                    if release_mount "$mp"; then
+                        break
+                    fi
+
+                    log_warn "Failed to unmount $mp: $RELEASE_ERR"
+
+                    holders=$(list_mount_holders "$mp" | head -n 10)
+
+                    if [ -z "$holders" ]; then
+                        holders="(none identified)"
+                    fi
+
+                    log_warn "Processes using $mp: $(tr '\n' ' ' <<< "$holders")"
+
+                    if ! dialog_confirm "Failed to unmount $mp:\n${RELEASE_ERR//$'\n'/\\n}\n\nProcesses using it:\n${holders//$'\n'/\\n}\n\nClose them (from another terminal or the desktop), then choose Retry." "Retry" "Exit" 20 70; then
+
+                        log "Cancelled by the user: could not unmount $mp."
+                        EXIT_NOTE="Nothing was modified."
+                        exit 0
+
+                    fi
+
+                done
+
+            done
+
+        fi
+
+        for loop in "${loop_list[@]}"; do
+
+            while true; do
+
+                log "Trying to detach $loop"
+
+                if RELEASE_ERR=$(LC_ALL=C losetup -d "$loop" 2>&1); then
+                    break
+                fi
+
+                log_warn "Failed to detach $loop: $RELEASE_ERR"
+
+                if ! dialog_confirm "Failed to detach $loop:\n${RELEASE_ERR//$'\n'/\\n}\n\nSolve it, then choose Retry." "Retry" "Exit" 14 70; then
+
+                    log "Cancelled by the user: could not detach $loop."
+                    EXIT_NOTE="Nothing was modified."
+                    exit 0
+
+                fi
+
+            done
 
         done
 
     done
 
-    log "All mount points were unmounted"
+    # Passes are repeated because something may attach or mount the image again as fast as it is released
+    # (an automounter). The cap is a safety net against that.
+    log_error "Could not free $what."
+
+    dialog_throw_error "Error: could not free $what.\n\nUnmount it and detach its loop devices by hand (umount, then losetup -d) and run the repacker again." 13 66
+
+}
+
+# Success path only. Flushes everything and unmounts every mount of the two loop devices of the
+# session (the mount points of the repacker and anything else that mounted them, like a desktop
+# automounter) WITHOUT the lazy fallback, retrying for a few seconds in case something still holds
+# one. If a mount stays, the image may not be clean, so the repacker stops (dialog_throw_error
+# removes the image).
+unmount_checked() {
+
+    local attempt
+    local entries
+    local line
+    local mp
+    local remaining
+    local -a mount_lines
+
+    log "Flushing data to the image (sync)"
+    sync
+
+    for ((attempt = 1; attempt <= 5; attempt++)); do
+
+        entries=$(list_loop_mounts "$LOOP_TGT" "$LOOP_SRC")
+
+        if [ -z "$entries" ]; then
+            log "All mount points were unmounted"
+            return 0
+        fi
+
+        mapfile -t mount_lines <<< "$entries"
+
+        for line in "${mount_lines[@]}"; do
+
+            IFS=$'\t' read -r _ _ mp <<< "$line"
+
+            log_debug "Executing command: umount $mp (attempt $attempt)"
+            umount "$mp" >> "$LOG_FILE" 2>&1
+
+        done
+
+        if [ -z "$(list_loop_mounts "$LOOP_TGT" "$LOOP_SRC")" ]; then
+            log "All mount points were unmounted"
+            return 0
+        fi
+
+        sleep 1
+
+    done
+
+    remaining=$(list_loop_mounts "$LOOP_TGT" "$LOOP_SRC" | cut -f3 | paste -sd' ' -)
+
+    log_error "Could not unmount: $remaining"
+
+    dialog_throw_error "Error: cannot unmount: $remaining\n\nThe image was not finished cleanly, so it will be removed." 12 66
 
 }
 
@@ -1107,6 +1300,17 @@ else
     log "Repacked images directory exists: $REPACKED_IMAGES_DIR"
 fi
 
+
+# The folder must be writable: a read-only filesystem or a missing permission is found now, not after
+# the analysis of the image
+WRITE_TEST=$(mktemp -p "$REPACKED_IMAGES_DIR" ".write-test.XXXXXX" 2>>"$LOG_FILE")
+
+if [ -z "$WRITE_TEST" ]; then
+    dialog_throw_error "Error: cannot write to the repacked images folder:\n$REPACKED_IMAGES_DIR"
+fi
+
+rm -f -- "$WRITE_TEST"
+
 log_header "IMAGE DISCOVERY"
 
 # 2. Collect .img files into an array
@@ -1179,9 +1383,14 @@ if [ ! -f "$ORIGINAL_IMAGE" ] || [ ! -r "$ORIGINAL_IMAGE" ]; then
     dialog_throw_error "Error: $IMAGE_NAME is not a readable file."
 fi
 
-assert_image_not_in_use "$ORIGINAL_IMAGE" "The original image"
+# The repacker only works on images that are free: an attached or mounted one is released, with the
+# consent of the user, or refused
+ensure_image_free "$ORIGINAL_IMAGE" "The original image"
 
 assert_img_fs "$ORIGINAL_IMAGE" "ext4"
+
+# Scope of the repacker (MBR, one partition, 512-byte sectors): checked before anything is attached
+read_source_layout
 
 log_header "SOURCE IMAGE ANALYSIS"
 
@@ -1207,13 +1416,14 @@ if [ ! -b "${LOOP_SRC}p1" ]; then
     dialog_throw_error "Error: partition device ${LOOP_SRC}p1 was not created."
 fi
 
+# Before mounting: an image that needs journal recovery cannot be mounted read-only
+read_ext4_traits
+
 log "Mounting original image partition (read-only)"
 log_debug "Executing command: mount -o ro ${LOOP_SRC}p1 $MNT_SRC_ROOT"
 mount -o ro "${LOOP_SRC}p1" "$MNT_SRC_ROOT" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot mount the original image partition read-only."
 log "Mounted ${LOOP_SRC}p1 -> $MNT_SRC_ROOT"
-
-read_source_layout
 
 # The files the repacker has to rewrite: failing now costs seconds, failing later costs the whole copy
 if [ ! -f "$MNT_SRC_ROOT/boot/armbianEnv.txt" ]; then
@@ -1223,8 +1433,6 @@ fi
 if [ ! -f "$MNT_SRC_ROOT/etc/fstab" ]; then
     dialog_throw_error "Error: the original image has no /etc/fstab."
 fi
-
-read_ext4_traits
 
 dialog_show_wait "Measuring the boot files. Please wait..."
 
@@ -1360,6 +1568,16 @@ if [ "$OUTPUT_SIZE" -gt "$MBR_MAX_BYTES" ]; then
 
 fi
 
+# A FAT filesystem cannot hold a file of 4 GiB or more
+HOST_FS=$(stat -f -c %T "$REPACKED_IMAGES_DIR" 2>/dev/null)
+log_debug "Variable [HOST_FS] = '${HOST_FS:-<empty>}'"
+
+if [ "$HOST_FS" = "msdos" ] && [ "$OUTPUT_SIZE" -ge 4294967296 ]; then
+
+    dialog_throw_error "The repacked images folder is on a FAT filesystem, which cannot hold a file of $(fmt_bytes "$OUTPUT_SIZE").\n\nUse a folder on another filesystem (ext4, exFAT, NTFS) and run the repacker again." 13 66
+
+fi
+
 # The space of the PC where the image is written: the file is sparse at first, and a disk that is too
 # small would only fail in the middle of the copy. The old image, if any, is replaced and frees its space
 HOST_FREE=$(df -B1 --output=avail "$REPACKED_IMAGES_DIR" 2>>"$LOG_FILE" | tail -n 1 | tr -dc '0-9')
@@ -1379,11 +1597,15 @@ fi
 
 if [ -e "$IMAGE" ] || [ -L "$IMAGE" ]; then
 
+    if [ -d "$IMAGE" ]; then
+        dialog_throw_error "Error: $IMAGE is a directory."
+    fi
+
     if [ "$ORIGINAL_IMAGE" -ef "$IMAGE" ]; then
         dialog_throw_error "Error: the repacked image would replace the original image itself."
     fi
 
-    assert_image_not_in_use "$IMAGE" "The repacked image"
+    ensure_image_free "$IMAGE" "The repacked image"
 
     if ! dialog_confirm "The repacked image already exists:\n$IMAGE\n\nIt will be replaced." "Replace" "Exit" 12 70; then
 
