@@ -82,9 +82,10 @@ REPACKED_IMAGES_DIR="$SCRIPT_DIR/repacked-images"
 SESSION_ID="armbian-amlogic-image-repacker-$$"
 WORK_DIR="/mnt/$SESSION_ID"
 
-# Mount points: the ROOT partition of the original image (its /boot is inside it) and the BOOT and
-# ROOT partitions of the repacked image
+# Mount points: the ROOT partition of the original image, its BOOT partition (only when the original
+# has a separate /boot) and the BOOT and ROOT partitions of the repacked image
 MNT_SRC_ROOT="${WORK_DIR}/src_root"
+MNT_SRC_BOOT="${WORK_DIR}/src_boot"
 MNT_TGT_BOOT="${WORK_DIR}/tgt_boot"
 MNT_TGT_ROOT="${WORK_DIR}/tgt_root"
 
@@ -102,10 +103,14 @@ BACKTITLE="Armbian Amlogic Image Repacker - UNOFFICIAL SCRIPT - by Fábio Haruo 
 
 # ------------------------------------------------------------------------------
 # RSYNC OPTIONS (single source of truth)
-# BOOT is FAT32: no symlinks (-L copies their targets), no owners and no permissions.
+# BOOT is FAT32: no symlinks (-L copies their targets), no owners and no permissions. Where the
+# original /boot comes from only changes what is left out (choose_boot_rsync_opts adds it): the
+# lost+found of an ext2/ext4 partition, and what Windows creates on a FAT partition.
 # ROOT keeps everything; /boot lives on its own partition and lost+found is created by mkfs.
 # ------------------------------------------------------------------------------
 RSYNC_BOOT_OPTS=(-rtL --no-owner --no-group --no-perms)
+RSYNC_BOOT_EXCLUDES_EXT=(--exclude='/lost+found')
+RSYNC_BOOT_EXCLUDES_VFAT=(--exclude='/System Volume Information' --exclude='/$RECYCLE.BIN' --exclude='/RECYCLER' --exclude='/RECYCLED' --exclude='/FOUND.[0-9][0-9][0-9]')
 RSYNC_ROOT_OPTS=(-aAXH --numeric-ids --exclude='/boot/*' --exclude='/lost+found')
 
 # ------------------------------------------------------------------------------
@@ -138,6 +143,9 @@ CHECK_DST_DIR="${WORK_DIR}/dry_run_dst"
 SRC_PTTYPE=""
 SRC_PARTS=""
 SRC_P1_START=""
+SRC_BOOT_DEV=""
+SRC_BOOT_FSTYPE=""
+SRC_BOOT_DIR=""
 SRC_ROOT_DEV=""
 SRC_ROOT_FSTYPE=""
 EXT4_FEATURES=""
@@ -513,9 +521,9 @@ cleanup_mounts() {
 
     if [ -z "$WORK_DIR" ]; then return; fi
 
-    umount "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" 2>/dev/null
+    umount "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null
 
-    umount -l "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" 2>/dev/null
+    umount -l "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null
 
     if [ -n "$LOOP_TGT" ]; then
 
@@ -789,24 +797,62 @@ dialog_confirm_extra() {
 # 6. IMAGE VALIDATION
 # ==============================================================================
 
-# Reads the device and the filesystem type of the partition that holds the root of the original
-# image, and ends the repacker with an error when the type is not one the repacker can read. The
-# image has to be attached already (LOOP_SRC): the type is detected on the partition node, so the
-# image is attached only once, read-only, and never changed.
+# Reads the devices and the filesystem types of the partitions of the original image, and ends the
+# repacker with an error when a type is not one the repacker can read. With one partition it is the
+# ROOT (ext4, with /boot inside it). With two partitions the first is the BOOT (ext2, ext4 or vfat)
+# and the second is the ROOT (ext4). The image has to be attached already (LOOP_SRC): the types are
+# detected on the partition nodes, so the image is attached only once, read-only, and never changed.
 read_source_filesystems() {
 
-    SRC_ROOT_DEV="${LOOP_SRC}p1"
+    if [ "$SRC_PARTS" -eq 2 ]; then
+        SRC_BOOT_DEV="${LOOP_SRC}p1"
+        SRC_ROOT_DEV="${LOOP_SRC}p2"
+    else
+        SRC_BOOT_DEV=""
+        SRC_ROOT_DEV="${LOOP_SRC}p1"
+    fi
+
+    # The partition nodes are created by udev: the image can be attached and a node still be missing
+    if [ -n "$SRC_BOOT_DEV" ] && [ ! -b "$SRC_BOOT_DEV" ]; then
+        dialog_throw_error "Error: partition device $SRC_BOOT_DEV was not created."
+    fi
+
+    if [ ! -b "$SRC_ROOT_DEV" ]; then
+        dialog_throw_error "Error: partition device $SRC_ROOT_DEV was not created."
+    fi
 
     SRC_ROOT_FSTYPE=$(blkid -o value -s TYPE "$SRC_ROOT_DEV" 2>>"$LOG_FILE")
 
+    if [ -n "$SRC_BOOT_DEV" ]; then
+        SRC_BOOT_FSTYPE=$(blkid -o value -s TYPE "$SRC_BOOT_DEV" 2>>"$LOG_FILE")
+    else
+        SRC_BOOT_FSTYPE="none"
+    fi
+
+    log_debug "Variable [SRC_BOOT_DEV] = '${SRC_BOOT_DEV:-<none>}'"
+    log_debug "Variable [SRC_BOOT_FSTYPE] = '${SRC_BOOT_FSTYPE:-<empty>}'"
     log_debug "Variable [SRC_ROOT_DEV] = '$SRC_ROOT_DEV'"
     log_debug "Variable [SRC_ROOT_FSTYPE] = '${SRC_ROOT_FSTYPE:-<empty>}'"
 
-    if [ "$SRC_ROOT_FSTYPE" != "ext4" ]; then
-        dialog_throw_error "Expected the filesystem 'ext4' on the first partition of the image, but found '${SRC_ROOT_FSTYPE:-none}'."
+    if [ -z "$SRC_BOOT_DEV" ]; then
+
+        if [ "$SRC_ROOT_FSTYPE" != "ext4" ]; then
+            dialog_throw_error "Expected the filesystem 'ext4' on the first partition of the image, but found '${SRC_ROOT_FSTYPE:-none}'."
+        fi
+
+    else
+
+        if ! [[ "$SRC_BOOT_FSTYPE" =~ ^(ext2|ext4|vfat)$ ]]; then
+            dialog_throw_error "Expected ext2, ext4 or vfat on the first partition (/boot) of the image, but found '${SRC_BOOT_FSTYPE:-none}'."
+        fi
+
+        if [ "$SRC_ROOT_FSTYPE" != "ext4" ]; then
+            dialog_throw_error "Expected the filesystem 'ext4' on the second partition (root) of the image, but found '${SRC_ROOT_FSTYPE:-none}'."
+        fi
+
     fi
 
-    log "Filesystem validation passed: $SRC_ROOT_FSTYPE"
+    log "Filesystem validation passed: boot $SRC_BOOT_FSTYPE, root $SRC_ROOT_FSTYPE"
 
 }
 
@@ -815,12 +861,12 @@ read_source_filesystems() {
 # Read the facts of the original image and measure what has to be copied. They set the globals
 # declared at the top (SRC_*, EXT4_*, *_BYTES) and are called outside $( ), so that an error ends
 # the repacker through dialog_throw_error. They need the original image attached (LOOP_SRC) and
-# mounted read-only (MNT_SRC_ROOT).
+# mounted read-only (MNT_SRC_ROOT, and MNT_SRC_BOOT when the original has a separate /boot).
 # ==============================================================================
 
 # Reads the type of the partition table, the number of partitions and the start sector of the first
 # partition of the original image, and checks that the image is inside the scope of the repacker: an
-# MBR (dos) table with exactly one partition and 512-byte sectors. The lowest start is used in case
+# MBR (dos) table with one or two partitions and 512-byte sectors. The lowest start is used in case
 # the table is out of order.
 read_source_layout() {
 
@@ -842,8 +888,8 @@ read_source_layout() {
         dialog_throw_error "Error: the partition table of the original image is '${SRC_PTTYPE:-none}'.\n\nThis repacker only supports images with an MBR (dos) partition table."
     fi
 
-    if [ "$SRC_PARTS" -ne 1 ]; then
-        dialog_throw_error "Error: the original image has $SRC_PARTS partitions.\n\nThis repacker expects an image with exactly one partition (ext4, with /boot inside it)."
+    if [ "$SRC_PARTS" -ne 1 ] && [ "$SRC_PARTS" -ne 2 ]; then
+        dialog_throw_error "Error: the original image has $SRC_PARTS partitions.\n\nThis repacker expects an image with one partition (the root, with /boot inside it) or two (/boot and the root)."
     fi
 
     if ! [[ "$SRC_P1_START" =~ ^[0-9]+$ ]]; then
@@ -853,6 +899,17 @@ read_source_layout() {
     if ! LC_ALL=C fdisk -l "$ORIGINAL_IMAGE" 2>>"$LOG_FILE" | grep -q 'Sector size (logical/physical): 512 bytes / 512 bytes'; then
         dialog_throw_error "Error: the original image does not use 512-byte sectors.\n\nThis repacker only supports 512-byte sectors."
     fi
+
+}
+
+# Tells if the output of dumpe2fs -h has the needs_recovery feature: the filesystem was not cleanly
+# unmounted and its journal was not replayed.
+# Arguments: $1 - the output of dumpe2fs -h.
+needs_journal_recovery() {
+
+    local info="$1"
+
+    sed -n 's/^Filesystem features:[[:space:]]*//p' <<< "$info" | tr ' ' '\n' | grep -qx 'needs_recovery'
 
 }
 
@@ -871,7 +928,7 @@ read_ext4_traits() {
 
     # The original image is attached read-only, so a journal that needs recovery cannot be replayed and
     # the read-only mount fails with a message that says nothing about the cause
-    if sed -n 's/^Filesystem features:[[:space:]]*//p' <<< "$info" | tr ' ' '\n' | grep -qx 'needs_recovery'; then
+    if needs_journal_recovery "$info"; then
         dialog_throw_error "Error: the filesystem of the original image was not cleanly unmounted (it needs journal recovery).\n\nThe repacker reads the image read-only and cannot recover it. Attach a COPY of the image (losetup -fP --show), run e2fsck -fp on its partition, detach it and try again." 15 70
     fi
 
@@ -889,6 +946,68 @@ read_ext4_traits() {
     if [ -z "$EXT4_FEATURES" ] || ! [[ "$EXT4_BLOCK_SIZE" =~ ^[0-9]+$ ]] || ! [[ "$EXT4_INODE_SIZE" =~ ^[0-9]+$ ]]; then
         dialog_throw_error "Error: cannot read the ext4 features of the original image."
     fi
+
+}
+
+# Ends the repacker with an error when the ext2/ext4 BOOT partition of the original image needs
+# journal recovery: a read-only mount cannot replay it, and a /boot read without it can miss files.
+# Arguments: $1 - the BOOT partition device.
+assert_boot_clean() {
+
+    local dev="$1"
+    local info
+
+    info=$(LC_ALL=C dumpe2fs -h "$dev" 2>>"$LOG_FILE")
+
+    if needs_journal_recovery "$info"; then
+        dialog_throw_error "Error: the /boot partition of the original image was not cleanly unmounted (it needs journal recovery).\n\nThe repacker reads the image read-only and cannot recover it. Attach a COPY of the image (losetup -fP --show), run e2fsck -fp on its first partition, detach it and try again." 15 70
+    fi
+
+}
+
+# Ends the repacker with an error when the first partition of the original image is an EFI System
+# Partition (a FAT partition with an EFI directory). Those images are for UEFI machines and keep
+# /boot inside the ROOT: the repacker supports ARM images with an MBR and an armbianEnv.txt only.
+# It uses SRC_BOOT_FSTYPE and SRC_BOOT_DIR, so the BOOT partition has to be mounted already.
+assert_boot_not_esp() {
+
+    if [ "$SRC_BOOT_FSTYPE" = "vfat" ] && [ -d "$SRC_BOOT_DIR/EFI" ]; then
+        dialog_throw_error "Error: the first partition of the original image is an EFI System Partition (it has an EFI directory).\n\nThis repacker only supports ARM images with an MBR partition table and a /boot with armbianEnv.txt. UEFI images are not supported."
+    fi
+
+}
+
+# Ends the repacker with an error when the /boot of the original image has symbolic links that cannot
+# be copied right. The BOOT partition is FAT and cannot hold links, so rsync copies what each link
+# points to (-L). An absolute link would be followed on this PC and not in the image, and a broken
+# link has nothing to copy. The links of Armbian (Image, uInitrd, dtb...) are relative.
+assert_boot_links() {
+
+    local bad
+
+    bad=$(find "$SRC_BOOT_DIR" -type l \( -lname '/*' -o -xtype l \) -printf '  %P -> %l\n' 2>>"$LOG_FILE" | head -n 5)
+
+    if [ -n "$bad" ]; then
+        dialog_throw_error "Error: the /boot of the original image has symbolic links that cannot be copied:\n\n${bad//$'\n'/\\n}\n\nThe BOOT partition is FAT, so each link is copied as the file it points to. A link with an absolute path would be followed on this PC, and a broken link has nothing to copy. Fix the links in the original image and try again."
+    fi
+
+}
+
+# Adds to RSYNC_BOOT_OPTS what is left out of the copy of /boot, according to where it comes from:
+# the lost+found of an ext2/ext4 partition, or what Windows creates on a FAT partition. A /boot that
+# is inside the ROOT (SRC_BOOT_FSTYPE "none") needs nothing more.
+choose_boot_rsync_opts() {
+
+    case "$SRC_BOOT_FSTYPE" in
+        ext2|ext4)
+            RSYNC_BOOT_OPTS+=("${RSYNC_BOOT_EXCLUDES_EXT[@]}")
+            ;;
+        vfat)
+            RSYNC_BOOT_OPTS+=("${RSYNC_BOOT_EXCLUDES_VFAT[@]}")
+            ;;
+    esac
+
+    log_debug "Variable [RSYNC_BOOT_OPTS] = '${RSYNC_BOOT_OPTS[*]}'"
 
 }
 
@@ -920,9 +1039,9 @@ measure_boot() {
     local stats
     local rc
 
-    log_debug "Executing command: rsync ${RSYNC_BOOT_OPTS[*]} --dry-run --stats $MNT_SRC_ROOT/boot/ $CHECK_DST_DIR/"
+    log_debug "Executing command: rsync ${RSYNC_BOOT_OPTS[*]} --dry-run --stats $SRC_BOOT_DIR/ $CHECK_DST_DIR/"
 
-    stats=$(rsync_dry_run_stats "$MNT_SRC_ROOT/boot" "${RSYNC_BOOT_OPTS[@]}")
+    stats=$(rsync_dry_run_stats "$SRC_BOOT_DIR" "${RSYNC_BOOT_OPTS[@]}")
     rc=$?
 
     log_debug "BOOT dry-run summary (rsync exit status $rc): $(tr '\n' ' ' <<< "$stats")"
@@ -1607,6 +1726,7 @@ show_review() {
     local root_size
     local file_note="a new file"
     local size_note=""
+    local layout_note
     local text
 
     root_size=$(( OUTPUT_SIZE - P2_START * 512 ))
@@ -1619,9 +1739,15 @@ show_review() {
         size_note=" (original: $(fmt_bytes "$ORIGINAL_SIZE"))"
     fi
 
-    text="Original image:\n  $IMAGE_NAME\nNew image:\n  $(basename "$IMAGE")\n  size $(fmt_bytes "$OUTPUT_SIZE")$size_note - $file_note\n\nBOOT    FAT32  ${BOOT_MIB} MiB  label $BOOT_LABEL  (files: $(fmt_bytes "$BOOT_USED_BYTES"))\nROOTFS  ext4   $(fmt_bytes "$root_size")  label $ROOT_LABEL  (data: $(fmt_bytes "$ROOT_USED_BYTES"))"
+    if [ "$SRC_PARTS" -eq 2 ]; then
+        layout_note="2 partitions (boot: $SRC_BOOT_FSTYPE, rootfs: $SRC_ROOT_FSTYPE)"
+    else
+        layout_note="1 partition ($SRC_ROOT_FSTYPE)"
+    fi
 
-    log "Review: original=$IMAGE_NAME new=$IMAGE size=$OUTPUT_SIZE boot=${BOOT_MIB}MiB/$BOOT_LABEL rootfs=${root_size}B/$ROOT_LABEL replace=$REPLACE_EXISTING"
+    text="Original image:\n  $IMAGE_NAME\n  layout: $layout_note\nNew image:\n  $(basename "$IMAGE")\n  size $(fmt_bytes "$OUTPUT_SIZE")$size_note - $file_note\n\nBOOT    FAT32  ${BOOT_MIB} MiB  label $BOOT_LABEL  (files: $(fmt_bytes "$BOOT_USED_BYTES"))\nROOTFS  ext4   $(fmt_bytes "$root_size")  label $ROOT_LABEL  (data: $(fmt_bytes "$ROOT_USED_BYTES"))"
+
+    log "Review: original=$IMAGE_NAME layout=${SRC_PARTS}p(${SRC_BOOT_FSTYPE}/${SRC_ROOT_FSTYPE}) new=$IMAGE size=$OUTPUT_SIZE boot=${BOOT_MIB}MiB/$BOOT_LABEL rootfs=${root_size}B/$ROOT_LABEL replace=$REPLACE_EXISTING"
 
     if ! dialog_confirm "$text" "Start" "Exit" 18 78; then
 
@@ -1785,7 +1911,7 @@ fi
 # consent of the user, or refused
 ensure_image_free "$ORIGINAL_IMAGE" "The original image"
 
-# Scope of the repacker (MBR, one partition, 512-byte sectors): checked before anything is attached
+# Scope of the repacker (MBR, one or two partitions, 512-byte sectors): checked before anything is attached
 read_source_layout
 
 log_header "SOURCE IMAGE ANALYSIS"
@@ -1793,8 +1919,8 @@ log_header "SOURCE IMAGE ANALYSIS"
 dialog_show_wait "Reading the original image. Please wait..."
 
 log "Creating mount point directories"
-log_debug "Executing command: mkdir -p $MNT_SRC_ROOT $MNT_TGT_BOOT $MNT_TGT_ROOT $CHECK_DST_DIR"
-mkdir -p "$MNT_SRC_ROOT" "$MNT_TGT_BOOT" "$MNT_TGT_ROOT" "$CHECK_DST_DIR"
+log_debug "Executing command: mkdir -p $MNT_SRC_ROOT $MNT_SRC_BOOT $MNT_TGT_BOOT $MNT_TGT_ROOT $CHECK_DST_DIR"
+mkdir -p "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" "$MNT_TGT_BOOT" "$MNT_TGT_ROOT" "$CHECK_DST_DIR"
 dialog_assert_exit_status "Error: cannot create working directories."
 log "Mount directories created"
 
@@ -1808,15 +1934,15 @@ log "Loop device attached: $LOOP_SRC"
 # Wait for udev to create the partition nodes
 udevadm settle --timeout=30 >> "$LOG_FILE" 2>&1
 
-if [ ! -b "${LOOP_SRC}p1" ]; then
-    dialog_throw_error "Error: partition device ${LOOP_SRC}p1 was not created."
-fi
-
-# The device and the filesystem type of the ROOT of the original image
+# The devices and the filesystem types of the original image (it also checks the partition nodes)
 read_source_filesystems
 
 # Before mounting: an image that needs journal recovery cannot be mounted read-only
 read_ext4_traits "$SRC_ROOT_DEV"
+
+if [[ "$SRC_BOOT_FSTYPE" =~ ^ext[24]$ ]]; then
+    assert_boot_clean "$SRC_BOOT_DEV"
+fi
 
 log "Mounting original image partition (read-only)"
 log_debug "Executing command: mount -o ro $SRC_ROOT_DEV $MNT_SRC_ROOT"
@@ -1824,14 +1950,37 @@ mount -o ro "$SRC_ROOT_DEV" "$MNT_SRC_ROOT" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot mount the original image partition read-only."
 log "Mounted $SRC_ROOT_DEV -> $MNT_SRC_ROOT"
 
+# The /boot of the original image is in its own partition or inside the ROOT
+if [ -n "$SRC_BOOT_DEV" ]; then
+    log "Mounting original image boot partition (read-only)"
+    log_debug "Executing command: mount -o ro $SRC_BOOT_DEV $MNT_SRC_BOOT"
+    mount -o ro "$SRC_BOOT_DEV" "$MNT_SRC_BOOT" >> "$LOG_FILE" 2>&1
+    dialog_assert_exit_status "Error: cannot mount the boot partition of the original image read-only."
+    log "Mounted $SRC_BOOT_DEV -> $MNT_SRC_BOOT"
+    SRC_BOOT_DIR="$MNT_SRC_BOOT"
+else
+    SRC_BOOT_DIR="$MNT_SRC_ROOT/boot"
+fi
+
+log_debug "Variable [SRC_BOOT_DIR] = '$SRC_BOOT_DIR'"
+
+# An EFI System Partition is not a /boot: this repacker is for ARM images with an MBR only
+assert_boot_not_esp
+
 # The files the repacker has to rewrite: failing now costs seconds, failing later costs the whole copy
-if [ ! -f "$MNT_SRC_ROOT/boot/armbianEnv.txt" ]; then
+if [ ! -f "$SRC_BOOT_DIR/armbianEnv.txt" ]; then
     dialog_throw_error "Error: the original image has no /boot/armbianEnv.txt.\n\nIt does not look like an Armbian image for Amlogic devices."
 fi
 
 if [ ! -f "$MNT_SRC_ROOT/etc/fstab" ]; then
     dialog_throw_error "Error: the original image has no /etc/fstab."
 fi
+
+# The symbolic links of /boot become files on the FAT partition: bad links are found before the copy
+assert_boot_links
+
+# What is left out of the copy of /boot depends on where the original /boot comes from
+choose_boot_rsync_opts
 
 dialog_show_wait "Measuring the boot files. Please wait..."
 
@@ -2167,13 +2316,13 @@ log "Mounted ${LOOP_TGT}p2 -> $MNT_TGT_ROOT"
 
 log_header "FILE COPY OPERATIONS"
 
-df -h "$MNT_SRC_ROOT" "$MNT_TGT_BOOT" "$MNT_TGT_ROOT" >> "$LOG_FILE" 2>&1
+df -h "$MNT_SRC_ROOT" "$SRC_BOOT_DIR" "$MNT_TGT_BOOT" "$MNT_TGT_ROOT" >> "$LOG_FILE" 2>&1
 
 dialog_show_wait "Copying boot files. This may take a few minutes..."
 
 log "Copying boot files to the repacked boot partition"
-log_debug "Executing command: rsync ${RSYNC_BOOT_OPTS[*]} --stats $MNT_SRC_ROOT/boot/ $MNT_TGT_BOOT/"
-rsync "${RSYNC_BOOT_OPTS[@]}" --stats "$MNT_SRC_ROOT/boot/" "$MNT_TGT_BOOT/" >> "$LOG_FILE" 2>&1
+log_debug "Executing command: rsync ${RSYNC_BOOT_OPTS[*]} --stats $SRC_BOOT_DIR/ $MNT_TGT_BOOT/"
+rsync "${RSYNC_BOOT_OPTS[@]}" --stats "$SRC_BOOT_DIR/" "$MNT_TGT_BOOT/" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot copy boot files."
 log "Boot files copied successfully"
 
@@ -2185,7 +2334,7 @@ rsync "${RSYNC_ROOT_OPTS[@]}" --stats "$MNT_SRC_ROOT/" "$MNT_TGT_ROOT/" >> "$LOG
 dialog_assert_exit_status "Error: cannot copy rootfs files."
 log "Rootfs files copied successfully"
 
-df -h "$MNT_SRC_ROOT" "$MNT_TGT_BOOT" "$MNT_TGT_ROOT" >> "$LOG_FILE" 2>&1
+df -h "$MNT_SRC_ROOT" "$SRC_BOOT_DIR" "$MNT_TGT_BOOT" "$MNT_TGT_ROOT" >> "$LOG_FILE" 2>&1
 
 log_header "UUID RETRIEVAL AND CONFIGURATION"
 
@@ -2296,8 +2445,11 @@ log "You can find your repacked image at: $IMAGE"
     echo "  REPACKING SUMMARY"
     echo "================================================================================"
     echo "Original Image: $ORIGINAL_IMAGE"
+    echo "Original Layout: $SRC_PARTS partition(s), boot: $SRC_BOOT_FSTYPE, rootfs: $SRC_ROOT_FSTYPE"
     echo "Repacked Image: $IMAGE"
     echo "Boot Partition Size: $BOOT_SIZE"
+    echo "Boot Partition Label: $BOOT_LABEL"
+    echo "Root Partition Label: $ROOT_LABEL"
     echo "Boot Partition UUID: ${NEW_UUID_BOOT:-N/A}"
     echo "Root Partition UUID: ${NEW_UUID_ROOT:-N/A}"
     echo "Session End: $(date '+%Y-%m-%d %H:%M:%S %Z')"
