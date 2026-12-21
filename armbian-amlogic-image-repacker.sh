@@ -23,7 +23,7 @@ fi
 # Packages (Debian/Ubuntu): ncurses-bin, dialog, dosfstools, e2fsprogs, util-linux, fdisk,
 # diffutils, rsync and udev.
 # ------------------------------------------------------------------------------
-REQUIRED_COMMANDS=(awk blkid clear cmp dialog dumpe2fs e2fsck fdisk findmnt flock fsck.vfat losetup mkfs.ext4 mkfs.vfat mount rsync tput udevadm umount)
+REQUIRED_COMMANDS=(awk blkid clear cmp dialog dmesg dumpe2fs e2fsck fdisk findmnt flock fsck.vfat losetup mkfs.ext4 mkfs.vfat mount rsync tput udevadm umount)
 
 MISSING_COMMANDS=()
 
@@ -491,6 +491,14 @@ SCRIPT_START=""
 # Set when something must be printed AFTER the screen is cleared, otherwise it would be erased
 EXIT_NOTE=""
 
+# Kernel log level of the console. The kernel prints messages (loop devices, mounts, filesystem
+# errors) straight to a text console (VT) and they would be drawn over the dialogs. The level is
+# lowered to 1 while the repacker runs and set back to this value by on_exit. 7 is the kernel
+# default, used if the current value cannot be read
+ORIGINAL_LOG_LEVEL=$(awk '{print $1}' /proc/sys/kernel/printk 2>/dev/null)
+
+[[ "$ORIGINAL_LOG_LEVEL" =~ ^[0-7]$ ]] || ORIGINAL_LOG_LEVEL=7
+
 # ------------------------------------------------------------------------------
 # CLEANUP FUNCTION
 # Unmounts all partitions, detaches the loop devices and removes the work directory.
@@ -575,6 +583,8 @@ on_exit() {
 
     [ -n "$THEME" ] && rm -f "$THEME"
 
+    dmesg -n "$ORIGINAL_LOG_LEVEL" 2>/dev/null
+
     clear
     echo "Repacker finished or interrupted."
 
@@ -590,6 +600,9 @@ trap on_exit EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Keeps the kernel messages out of the dialogs (restored by on_exit)
+dmesg -n 1 2>/dev/null
 
 # ==============================================================================
 # 5. DIALOG HELPERS
@@ -1370,7 +1383,7 @@ ask_labels() {
         if [ "$status" -ne 0 ]; then
 
             log_warn "User cancelled the labels selection"
-            echo "Selection cancelled."
+            EXIT_NOTE="Nothing was modified."
             exit 0
 
         fi
@@ -1762,7 +1775,7 @@ log_debug "Variable [DIALOG_EXIT_STATUS] = '$EXIT_STATUS'"
 
 if [ "$EXIT_STATUS" -ne 0 ]; then
     log_warn "User cancelled image selection"
-    echo "Selection cancelled."
+    EXIT_NOTE="Nothing was modified."
     exit 0
 fi
 
@@ -1861,7 +1874,7 @@ log_debug "Variable [DIALOG_EXIT_STATUS] = '$EXIT_STATUS'"
 
 if [ "$EXIT_STATUS" -ne 0 ]; then
     log_warn "User cancelled boot size selection"
-    echo "Selection cancelled."
+    EXIT_NOTE="Nothing was modified."
     exit 0
 fi
 
