@@ -138,6 +138,8 @@ CHECK_DST_DIR="${WORK_DIR}/dry_run_dst"
 SRC_PTTYPE=""
 SRC_PARTS=""
 SRC_P1_START=""
+SRC_ROOT_DEV=""
+SRC_ROOT_FSTYPE=""
 EXT4_FEATURES=""
 EXT4_BLOCK_SIZE=""
 EXT4_INODE_SIZE=""
@@ -787,40 +789,24 @@ dialog_confirm_extra() {
 # 6. IMAGE VALIDATION
 # ==============================================================================
 
-# Ends the repacker with an error when the first partition of an image is not the expected
-# filesystem. The image is attached read-only, so it is never changed. The loop device is always
-# detached before the answer is checked.
-# Arguments: $1 - image path; $2 - expected filesystem type (e.g. ext4).
-assert_img_fs() {
+# Reads the device and the filesystem type of the partition that holds the root of the original
+# image, and ends the repacker with an error when the type is not one the repacker can read. The
+# image has to be attached already (LOOP_SRC): the type is detected on the partition node, so the
+# image is attached only once, read-only, and never changed.
+read_source_filesystems() {
 
-    local img_path="$1"
-    local expected_fstype="$2"
-    local loop_dev
-    local img_fstype
+    SRC_ROOT_DEV="${LOOP_SRC}p1"
 
-    log "Validating the filesystem of the image: $img_path (expected: $expected_fstype)"
+    SRC_ROOT_FSTYPE=$(blkid -o value -s TYPE "$SRC_ROOT_DEV" 2>>"$LOG_FILE")
 
-    loop_dev=$(losetup -r -fP --show "$img_path" 2>>"$LOG_FILE")
+    log_debug "Variable [SRC_ROOT_DEV] = '$SRC_ROOT_DEV'"
+    log_debug "Variable [SRC_ROOT_FSTYPE] = '${SRC_ROOT_FSTYPE:-<empty>}'"
 
-    if [ -z "$loop_dev" ]; then
-        dialog_throw_error "Could not attach the image '$img_path' to a loop device."
+    if [ "$SRC_ROOT_FSTYPE" != "ext4" ]; then
+        dialog_throw_error "Expected the filesystem 'ext4' on the first partition of the image, but found '${SRC_ROOT_FSTYPE:-none}'."
     fi
 
-    log_debug "Loop device: $loop_dev"
-
-    udevadm settle --timeout=30 >> "$LOG_FILE" 2>&1
-
-    img_fstype=$(blkid -o value -s TYPE "${loop_dev}p1" 2>>"$LOG_FILE")
-
-    losetup -d "$loop_dev" 2>>"$LOG_FILE" || log_warn "Could not detach the loop device $loop_dev."
-
-    log_debug "Detected filesystem on the first partition: ${img_fstype:-none}"
-
-    if [ "$img_fstype" != "$expected_fstype" ]; then
-        dialog_throw_error "Expected the filesystem '$expected_fstype' on the first partition of the image, but found '${img_fstype:-none}'."
-    fi
-
-    log "Filesystem validation passed: $img_fstype"
+    log "Filesystem validation passed: $SRC_ROOT_FSTYPE"
 
 }
 
@@ -870,16 +856,18 @@ read_source_layout() {
 
 }
 
-# Reads the ext4 traits of the first partition of the original image: the features, the block size
+# Reads the ext4 traits of a partition of the original image: the features, the block size
 # and the inode size. The new ROOTFS is created with exactly these, so that it never has a feature
 # that the original image does not have (the defaults of mkfs.ext4 change with the version of
 # e2fsprogs of the PC, and a kernel that does not know a feature cannot mount the filesystem).
 # Features that only mean "the filesystem is in use" are not features to create.
+# Arguments: $1 - the partition device (e.g. the ROOT of the original image).
 read_ext4_traits() {
 
+    local dev="$1"
     local info
 
-    info=$(LC_ALL=C dumpe2fs -h "${LOOP_SRC}p1" 2>>"$LOG_FILE")
+    info=$(LC_ALL=C dumpe2fs -h "$dev" 2>>"$LOG_FILE")
 
     # The original image is attached read-only, so a journal that needs recovery cannot be replayed and
     # the read-only mount fails with a message that says nothing about the cause
@@ -1797,8 +1785,6 @@ fi
 # consent of the user, or refused
 ensure_image_free "$ORIGINAL_IMAGE" "The original image"
 
-assert_img_fs "$ORIGINAL_IMAGE" "ext4"
-
 # Scope of the repacker (MBR, one partition, 512-byte sectors): checked before anything is attached
 read_source_layout
 
@@ -1826,14 +1812,17 @@ if [ ! -b "${LOOP_SRC}p1" ]; then
     dialog_throw_error "Error: partition device ${LOOP_SRC}p1 was not created."
 fi
 
+# The device and the filesystem type of the ROOT of the original image
+read_source_filesystems
+
 # Before mounting: an image that needs journal recovery cannot be mounted read-only
-read_ext4_traits
+read_ext4_traits "$SRC_ROOT_DEV"
 
 log "Mounting original image partition (read-only)"
-log_debug "Executing command: mount -o ro ${LOOP_SRC}p1 $MNT_SRC_ROOT"
-mount -o ro "${LOOP_SRC}p1" "$MNT_SRC_ROOT" >> "$LOG_FILE" 2>&1
+log_debug "Executing command: mount -o ro $SRC_ROOT_DEV $MNT_SRC_ROOT"
+mount -o ro "$SRC_ROOT_DEV" "$MNT_SRC_ROOT" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot mount the original image partition read-only."
-log "Mounted ${LOOP_SRC}p1 -> $MNT_SRC_ROOT"
+log "Mounted $SRC_ROOT_DEV -> $MNT_SRC_ROOT"
 
 # The files the repacker has to rewrite: failing now costs seconds, failing later costs the whole copy
 if [ ! -f "$MNT_SRC_ROOT/boot/armbianEnv.txt" ]; then
@@ -2147,8 +2136,8 @@ log_header "FILESYSTEM FORMATTING"
 dialog_show_wait "Formatting partitions. Please wait..."
 
 log "Formatting boot partition as FAT32"
-log_debug "Executing command: mkfs.vfat -n $BOOT_LABEL ${LOOP_TGT}p1"
-mkfs.vfat -n "$BOOT_LABEL" "${LOOP_TGT}p1" >> "$LOG_FILE" 2>&1
+log_debug "Executing command: mkfs.vfat -F 32 -n $BOOT_LABEL ${LOOP_TGT}p1"
+mkfs.vfat -F 32 -n "$BOOT_LABEL" "${LOOP_TGT}p1" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot format boot partition."
 log "Boot partition formatted successfully (FAT32, label: $BOOT_LABEL)"
 
