@@ -114,6 +114,17 @@ RSYNC_BOOT_EXCLUDES_VFAT=(--exclude='/System Volume Information' --exclude='/$RE
 RSYNC_ROOT_OPTS=(-aAXH --numeric-ids --exclude='/boot/*' --exclude='/lost+found')
 
 # ------------------------------------------------------------------------------
+# EXT4 PROFILE FOR OTHER FILESYSTEMS
+# When the ROOT of the original image is not ext4 (f2fs, xfs or nilfs2) there are no ext4 traits to
+# copy, so the new ROOTFS is created with a fixed conservative profile: only features that every
+# kernel since 3.18 mounts. Features that are new in e2fsprogs (orphan_file, metadata_csum_seed...)
+# are left out on purpose: an older ARM kernel cannot mount a filesystem that has them.
+# ------------------------------------------------------------------------------
+FALLBACK_EXT4_FEATURES="has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum"
+FALLBACK_EXT4_BLOCK_SIZE=4096
+FALLBACK_EXT4_INODE_SIZE=256
+
+# ------------------------------------------------------------------------------
 # SPACE CHECK (same rules as the installer)
 # rsync --dry-run measures the bytes of data that will be copied, with the same options as the real
 # copy. On top of that:
@@ -151,6 +162,7 @@ SRC_ROOT_FSTYPE=""
 EXT4_FEATURES=""
 EXT4_BLOCK_SIZE=""
 EXT4_INODE_SIZE=""
+EXT4_TRAITS_ORIGIN=""
 BOOT_USED_BYTES=""
 ROOT_USED_BYTES=""
 ROOT_NEED_BYTES=""
@@ -799,9 +811,10 @@ dialog_confirm_extra() {
 
 # Reads the devices and the filesystem types of the partitions of the original image, and ends the
 # repacker with an error when a type is not one the repacker can read. With one partition it is the
-# ROOT (ext4, with /boot inside it). With two partitions the first is the BOOT (ext2, ext4 or vfat)
-# and the second is the ROOT (ext4). The image has to be attached already (LOOP_SRC): the types are
-# detected on the partition nodes, so the image is attached only once, read-only, and never changed.
+# ROOT (with /boot inside it). With two partitions the first is the BOOT (ext2, ext4 or vfat) and the
+# second is the ROOT. The ROOT can be ext4, f2fs, xfs or nilfs2. The image has to be attached already
+# (LOOP_SRC): the types are detected on the partition nodes, so the image is attached only once,
+# read-only, and never changed.
 read_source_filesystems() {
 
     if [ "$SRC_PARTS" -eq 2 ]; then
@@ -836,8 +849,8 @@ read_source_filesystems() {
 
     if [ -z "$SRC_BOOT_DEV" ]; then
 
-        if [ "$SRC_ROOT_FSTYPE" != "ext4" ]; then
-            dialog_throw_error "Expected the filesystem 'ext4' on the first partition of the image, but found '${SRC_ROOT_FSTYPE:-none}'."
+        if ! [[ "$SRC_ROOT_FSTYPE" =~ ^(ext4|f2fs|xfs|nilfs2)$ ]]; then
+            dialog_throw_error "Expected ext4, f2fs, xfs or nilfs2 on the first partition of the image, but found '${SRC_ROOT_FSTYPE:-none}'."
         fi
 
     else
@@ -846,8 +859,8 @@ read_source_filesystems() {
             dialog_throw_error "Expected ext2, ext4 or vfat on the first partition (/boot) of the image, but found '${SRC_BOOT_FSTYPE:-none}'."
         fi
 
-        if [ "$SRC_ROOT_FSTYPE" != "ext4" ]; then
-            dialog_throw_error "Expected the filesystem 'ext4' on the second partition (root) of the image, but found '${SRC_ROOT_FSTYPE:-none}'."
+        if ! [[ "$SRC_ROOT_FSTYPE" =~ ^(ext4|f2fs|xfs|nilfs2)$ ]]; then
+            dialog_throw_error "Expected ext4, f2fs, xfs or nilfs2 on the second partition (root) of the image, but found '${SRC_ROOT_FSTYPE:-none}'."
         fi
 
     fi
@@ -949,6 +962,33 @@ read_ext4_traits() {
 
 }
 
+# Chooses the ext4 traits of the new ROOTFS. When the ROOT of the original image is ext4 they are the
+# ones of that image (read_ext4_traits, which also refuses an image that needs journal recovery).
+# For any other filesystem there is nothing to copy and the conservative profile is used.
+choose_ext4_traits() {
+
+    if [ "$SRC_ROOT_FSTYPE" = "ext4" ]; then
+
+        read_ext4_traits "$SRC_ROOT_DEV"
+
+        EXT4_TRAITS_ORIGIN="from the original image"
+
+    else
+
+        EXT4_FEATURES="$FALLBACK_EXT4_FEATURES"
+        EXT4_BLOCK_SIZE="$FALLBACK_EXT4_BLOCK_SIZE"
+        EXT4_INODE_SIZE="$FALLBACK_EXT4_INODE_SIZE"
+        EXT4_TRAITS_ORIGIN="from the conservative profile"
+
+        log "The ROOT of the original image is $SRC_ROOT_FSTYPE: the new ROOTFS uses the conservative ext4 profile"
+        log_debug "Variable [EXT4_FEATURES] = '$EXT4_FEATURES'"
+        log_debug "Variable [EXT4_BLOCK_SIZE] = '$EXT4_BLOCK_SIZE'"
+        log_debug "Variable [EXT4_INODE_SIZE] = '$EXT4_INODE_SIZE'"
+
+    fi
+
+}
+
 # Ends the repacker with an error when the ext2/ext4 BOOT partition of the original image needs
 # journal recovery: a read-only mount cannot replay it, and a /boot read without it can miss files.
 # Arguments: $1 - the BOOT partition device.
@@ -989,6 +1029,25 @@ assert_boot_links() {
 
     if [ -n "$bad" ]; then
         dialog_throw_error "Error: the /boot of the original image has symbolic links that cannot be copied:\n\n${bad//$'\n'/\\n}\n\nThe BOOT partition is FAT, so each link is copied as the file it points to. A link with an absolute path would be followed on this PC, and a broken link has nothing to copy. Fix the links in the original image and try again."
+    fi
+
+}
+
+# Warns when the extraargs line of armbianEnv.txt has rootfstype or rootflags and the ROOT of the
+# original image is not ext4. The repacker never changes extraargs, so those options, set for the
+# old filesystem, would reach the kernel that boots the new ext4 ROOTFS.
+warn_foreign_rootargs() {
+
+    local line
+
+    if [ "$SRC_ROOT_FSTYPE" = "ext4" ]; then
+        return 0
+    fi
+
+    line=$(grep -E '^[[:space:]]*extraargs=.*(rootfstype|rootflags)=' "$SRC_BOOT_DIR/armbianEnv.txt" 2>>"$LOG_FILE" | head -n 1)
+
+    if [ -n "$line" ]; then
+        dialog_show_warning "The extraargs line of armbianEnv.txt has rootfstype or rootflags, set for $SRC_ROOT_FSTYPE:\n\n$line\n\nThe repacker never changes extraargs, so the kernel will receive these options when it boots the new ext4 ROOTFS. If the image does not boot, edit armbianEnv.txt on the BOOT partition." 16 70
     fi
 
 }
@@ -1727,6 +1786,7 @@ show_review() {
     local file_note="a new file"
     local size_note=""
     local layout_note
+    local root_note
     local text
 
     root_size=$(( OUTPUT_SIZE - P2_START * 512 ))
@@ -1739,10 +1799,16 @@ show_review() {
         size_note=" (original: $(fmt_bytes "$ORIGINAL_SIZE"))"
     fi
 
+    root_note="$SRC_ROOT_FSTYPE"
+
+    if [ "$SRC_ROOT_FSTYPE" != "ext4" ]; then
+        root_note="$SRC_ROOT_FSTYPE -> ext4"
+    fi
+
     if [ "$SRC_PARTS" -eq 2 ]; then
-        layout_note="2 partitions (boot: $SRC_BOOT_FSTYPE, rootfs: $SRC_ROOT_FSTYPE)"
+        layout_note="2 partitions (boot: $SRC_BOOT_FSTYPE, rootfs: $root_note)"
     else
-        layout_note="1 partition ($SRC_ROOT_FSTYPE)"
+        layout_note="1 partition ($root_note)"
     fi
 
     text="Original image:\n  $IMAGE_NAME\n  layout: $layout_note\nNew image:\n  $(basename "$IMAGE")\n  size $(fmt_bytes "$OUTPUT_SIZE")$size_note - $file_note\n\nBOOT    FAT32  ${BOOT_MIB} MiB  label $BOOT_LABEL  (files: $(fmt_bytes "$BOOT_USED_BYTES"))\nROOTFS  ext4   $(fmt_bytes "$root_size")  label $ROOT_LABEL  (data: $(fmt_bytes "$ROOT_USED_BYTES"))"
@@ -1937,18 +2003,30 @@ udevadm settle --timeout=30 >> "$LOG_FILE" 2>&1
 # The devices and the filesystem types of the original image (it also checks the partition nodes)
 read_source_filesystems
 
-# Before mounting: an image that needs journal recovery cannot be mounted read-only
-read_ext4_traits "$SRC_ROOT_DEV"
+# Before mounting: the ext4 traits of the new ROOTFS. An ext4 original that needs journal recovery
+# cannot be mounted read-only, so it is refused here
+choose_ext4_traits
 
 if [[ "$SRC_BOOT_FSTYPE" =~ ^ext[24]$ ]]; then
     assert_boot_clean "$SRC_BOOT_DEV"
 fi
 
+ROOT_MOUNT_ERROR="Error: cannot mount the original image partition read-only."
+
+if [ "$SRC_ROOT_FSTYPE" != "ext4" ]; then
+    ROOT_MOUNT_ERROR="Error: cannot mount the $SRC_ROOT_FSTYPE root of the original image read-only.\n\nThe usual causes: this PC's kernel has no support for $SRC_ROOT_FSTYPE (see /proc/filesystems), or the filesystem was not cleanly unmounted and has a log that a read-only image cannot replay. Check a COPY of the image with the tools of that filesystem."
+fi
+
 log "Mounting original image partition (read-only)"
 log_debug "Executing command: mount -o ro $SRC_ROOT_DEV $MNT_SRC_ROOT"
 mount -o ro "$SRC_ROOT_DEV" "$MNT_SRC_ROOT" >> "$LOG_FILE" 2>&1
-dialog_assert_exit_status "Error: cannot mount the original image partition read-only."
+dialog_assert_exit_status "$ROOT_MOUNT_ERROR"
 log "Mounted $SRC_ROOT_DEV -> $MNT_SRC_ROOT"
+
+# f2fs and nilfs2 are mounted without replaying anything: what is read is their last checkpoint
+if [ "$SRC_ROOT_FSTYPE" = "f2fs" ] || [ "$SRC_ROOT_FSTYPE" = "nilfs2" ]; then
+    log_warn "The $SRC_ROOT_FSTYPE root was mounted read-only without any recovery: the files are those of its last checkpoint"
+fi
 
 # The /boot of the original image is in its own partition or inside the ROOT
 if [ -n "$SRC_BOOT_DEV" ]; then
@@ -1975,6 +2053,9 @@ fi
 if [ ! -f "$MNT_SRC_ROOT/etc/fstab" ]; then
     dialog_throw_error "Error: the original image has no /etc/fstab."
 fi
+
+# Options for the old filesystem in extraargs are not changed: the user is told
+warn_foreign_rootargs
 
 # The symbolic links of /boot become files on the FAT partition: bad links are found before the copy
 assert_boot_links
@@ -2290,9 +2371,10 @@ mkfs.vfat -F 32 -n "$BOOT_LABEL" "${LOOP_TGT}p1" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot format boot partition."
 log "Boot partition formatted successfully (FAT32, label: $BOOT_LABEL)"
 
-# The ext4 features, the block size and the inode size are the ones of the original image: "none"
-# clears the defaults of this PC, and only the features of the original are added back
-log "Formatting rootfs partition as EXT4 with the features of the original image"
+# The ext4 features, the block size and the inode size are the ones of the original image (or the
+# conservative profile when it is not ext4): "none" clears the defaults of this PC, and only those
+# features are added back
+log "Formatting rootfs partition as EXT4 (features $EXT4_TRAITS_ORIGIN)"
 log_debug "Executing command: mkfs.ext4 -O none,$EXT4_FEATURES -b $EXT4_BLOCK_SIZE -I $EXT4_INODE_SIZE -L $ROOT_LABEL ${LOOP_TGT}p2"
 mkfs.ext4 -O "none,$EXT4_FEATURES" -b "$EXT4_BLOCK_SIZE" -I "$EXT4_INODE_SIZE" -L "$ROOT_LABEL" "${LOOP_TGT}p2" >> "$LOG_FILE" 2>&1
 dialog_assert_exit_status "Error: cannot format rootfs partition."
