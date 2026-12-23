@@ -834,10 +834,10 @@ read_source_filesystems() {
         dialog_throw_error "Error: partition device $SRC_ROOT_DEV was not created."
     fi
 
-    SRC_ROOT_FSTYPE=$(blkid -o value -s TYPE "$SRC_ROOT_DEV" 2>>"$LOG_FILE")
+    SRC_ROOT_FSTYPE=$(blkid -p -o value -s TYPE "$SRC_ROOT_DEV" 2>>"$LOG_FILE")
 
     if [ -n "$SRC_BOOT_DEV" ]; then
-        SRC_BOOT_FSTYPE=$(blkid -o value -s TYPE "$SRC_BOOT_DEV" 2>>"$LOG_FILE")
+        SRC_BOOT_FSTYPE=$(blkid -p -o value -s TYPE "$SRC_BOOT_DEV" 2>>"$LOG_FILE")
     else
         SRC_BOOT_FSTYPE="none"
     fi
@@ -2423,12 +2423,12 @@ log_header "UUID RETRIEVAL AND CONFIGURATION"
 dialog_show_wait "Configuring boot settings. Please wait..."
 
 log "Retrieving UUIDs for new partitions"
-log_debug "Executing command: blkid -s UUID -o value ${LOOP_TGT}p1"
-NEW_UUID_BOOT=$(blkid -s UUID -o value "${LOOP_TGT}p1")
+log_debug "Executing command: blkid -p -s UUID -o value ${LOOP_TGT}p1"
+NEW_UUID_BOOT=$(blkid -p -s UUID -o value "${LOOP_TGT}p1")
 log_debug "Variable [NEW_UUID_BOOT] = '${NEW_UUID_BOOT:-<empty>}'"
 
-log_debug "Executing command: blkid -s UUID -o value ${LOOP_TGT}p2"
-NEW_UUID_ROOT=$(blkid -s UUID -o value "${LOOP_TGT}p2")
+log_debug "Executing command: blkid -p -s UUID -o value ${LOOP_TGT}p2"
+NEW_UUID_ROOT=$(blkid -p -s UUID -o value "${LOOP_TGT}p2")
 log_debug "Variable [NEW_UUID_ROOT] = '${NEW_UUID_ROOT:-<empty>}'"
 
 if [ -z "$NEW_UUID_BOOT" ] || [ -z "$NEW_UUID_ROOT" ]; then
