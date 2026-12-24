@@ -23,7 +23,7 @@ fi
 # Packages (Debian/Ubuntu): ncurses-bin, dialog, dosfstools, e2fsprogs, util-linux, fdisk,
 # diffutils, rsync and udev.
 # ------------------------------------------------------------------------------
-REQUIRED_COMMANDS=(awk blkid clear cmp dialog dmesg dumpe2fs e2fsck fdisk findmnt flock fsck.vfat losetup mkfs.ext4 mkfs.vfat mount rsync tput udevadm umount)
+REQUIRED_COMMANDS=(awk blkid clear cmp dialog dmesg dumpe2fs e2fsck fdisk findmnt flock fsck.vfat losetup mkfs.ext4 mkfs.vfat mount rsync tput truncate udevadm umount)
 
 MISSING_COMMANDS=()
 
@@ -160,6 +160,7 @@ SRC_BOOT_DIR=""
 SRC_ROOT_DEV=""
 SRC_ROOT_FSTYPE=""
 EXT4_FEATURES=""
+EXT4_FEATURES_DROPPED=""
 EXT4_BLOCK_SIZE=""
 EXT4_INODE_SIZE=""
 EXT4_TRAITS_ORIGIN=""
@@ -962,6 +963,61 @@ read_ext4_traits() {
 
 }
 
+# Keeps only the ext4 features that the mkfs.ext4 of this PC can create, so that an older e2fsprogs
+# does not stop the repacker. mkfs.ext4 -n validates a feature set on an empty sparse file without
+# formatting it. Some features only work with others (resize_inode needs sparse_super...), so the
+# features are added one by one, in as many rounds as needed until a round adds nothing.
+# Changes EXT4_FEATURES and fills EXT4_FEATURES_DROPPED.
+probe_ext4_features() {
+
+    local probe_file="$WORK_DIR/ext4_probe.img"
+    local -a pending=()
+    local -a rejected=()
+    local accepted=""
+    local added=1
+    local feature
+
+    if ! truncate -s 64M "$probe_file" 2>>"$LOG_FILE"; then
+        dialog_throw_error "Error: cannot create the temporary file to check the ext4 features."
+    fi
+
+    read -r -a pending <<< "${EXT4_FEATURES//,/ }"
+
+    while [ "$added" -eq 1 ]; do
+
+        added=0
+        rejected=()
+
+        for feature in "${pending[@]}"; do
+
+            if mkfs.ext4 -n -F -O "none,${accepted:+$accepted,}$feature" -b "$EXT4_BLOCK_SIZE" -I "$EXT4_INODE_SIZE" "$probe_file" >/dev/null 2>&1; then
+                accepted="${accepted:+$accepted,}$feature"
+                added=1
+            else
+                rejected+=("$feature")
+            fi
+
+        done
+
+        pending=("${rejected[@]}")
+
+    done
+
+    rm -f "$probe_file"
+
+    # Not a single feature: the problem is mkfs.ext4 itself, not the age of this PC
+    if [ -z "$accepted" ]; then
+        dialog_throw_error "Error: the mkfs.ext4 of this PC accepts none of the ext4 features of the original image."
+    fi
+
+    EXT4_FEATURES="$accepted"
+    EXT4_FEATURES_DROPPED="${pending[*]}"
+
+    log_debug "Variable [EXT4_FEATURES] = '$EXT4_FEATURES'"
+    log_debug "Variable [EXT4_FEATURES_DROPPED] = '${EXT4_FEATURES_DROPPED:-<empty>}'"
+
+}
+
 # Chooses the ext4 traits of the new ROOTFS. When the ROOT of the original image is ext4 they are the
 # ones of that image (read_ext4_traits, which also refuses an image that needs journal recovery).
 # For any other filesystem there is nothing to copy and the conservative profile is used.
@@ -971,7 +1027,16 @@ choose_ext4_traits() {
 
         read_ext4_traits "$SRC_ROOT_DEV"
 
+        probe_ext4_features
+
         EXT4_TRAITS_ORIGIN="from the original image"
+
+        if [ -n "$EXT4_FEATURES_DROPPED" ]; then
+
+            EXT4_TRAITS_ORIGIN="from the original image, without the unsupported ones"
+            log_warn "The mkfs.ext4 of this PC does not support these ext4 features of the original image, they are left out: $EXT4_FEATURES_DROPPED"
+
+        fi
 
     else
 
@@ -1788,6 +1853,7 @@ show_review() {
     local layout_note
     local root_note
     local text
+    local height=18
 
     root_size=$(( OUTPUT_SIZE - P2_START * 512 ))
 
@@ -1813,9 +1879,14 @@ show_review() {
 
     text="Original image:\n  $IMAGE_NAME\n  layout: $layout_note\nNew image:\n  $(basename "$IMAGE")\n  size $(fmt_bytes "$OUTPUT_SIZE")$size_note - $file_note\n\nBOOT    FAT32  ${BOOT_MIB} MiB  label $BOOT_LABEL  (files: $(fmt_bytes "$BOOT_USED_BYTES"))\nROOTFS  ext4   $(fmt_bytes "$root_size")  label $ROOT_LABEL  (data: $(fmt_bytes "$ROOT_USED_BYTES"))"
 
+    if [ -n "$EXT4_FEATURES_DROPPED" ]; then
+        text+="\n\next4 features left out (not supported by this PC):\n$EXT4_FEATURES_DROPPED"
+        height=22
+    fi
+
     log "Review: original=$IMAGE_NAME layout=${SRC_PARTS}p(${SRC_BOOT_FSTYPE}/${SRC_ROOT_FSTYPE}) new=$IMAGE size=$OUTPUT_SIZE boot=${BOOT_MIB}MiB/$BOOT_LABEL rootfs=${root_size}B/$ROOT_LABEL replace=$REPLACE_EXISTING"
 
-    if ! dialog_confirm "$text" "Start" "Exit" 18 78; then
+    if ! dialog_confirm "$text" "Start" "Exit" "$height" 78; then
 
         log "Cancelled by the user at the review"
         EXIT_NOTE="Nothing was modified."
