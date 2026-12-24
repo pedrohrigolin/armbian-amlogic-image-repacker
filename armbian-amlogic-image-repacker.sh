@@ -150,6 +150,9 @@ DEFAULT_ROOT_LABEL="ROOTFS"
 # Empty destination of the dry-runs
 CHECK_DST_DIR="${WORK_DIR}/dry_run_dst"
 
+# Lines of armbianEnv.txt that carry kernel options of the root filesystem
+FOREIGN_ROOTARGS_REGEX='^(extraargs|extraboardargs)=(|"|.*[[:space:]]"?)(rootflags|rootfstype)=|^rootflags='
+
 # Facts about the original image, filled by the functions of section 7. Empty until then
 SRC_PTTYPE=""
 SRC_PARTS=""
@@ -886,7 +889,7 @@ read_source_layout() {
 
     local starts
 
-    SRC_PTTYPE=$(blkid -o value -s PTTYPE "$ORIGINAL_IMAGE" 2>>"$LOG_FILE")
+    SRC_PTTYPE=$(blkid -p -o value -s PTTYPE "$ORIGINAL_IMAGE" 2>>"$LOG_FILE")
 
     starts=$(LC_ALL=C fdisk -l -o Start "$ORIGINAL_IMAGE" 2>>"$LOG_FILE" \
         | awk '/^ *Start/ {f=1; next} f && $1 ~ /^[0-9]+$/ {print $1}' | sort -n)
@@ -1007,7 +1010,7 @@ probe_ext4_features() {
 
     # Not a single feature: the problem is mkfs.ext4 itself, not the age of this PC
     if [ -z "$accepted" ]; then
-        dialog_throw_error "Error: the mkfs.ext4 of this PC accepts none of the ext4 features of the original image."
+        dialog_throw_error "Error: the mkfs.ext4 of this PC accepts none of the ext4 features of the new ROOTFS."
     fi
 
     EXT4_FEATURES="$accepted"
@@ -1027,16 +1030,7 @@ choose_ext4_traits() {
 
         read_ext4_traits "$SRC_ROOT_DEV"
 
-        probe_ext4_features
-
         EXT4_TRAITS_ORIGIN="from the original image"
-
-        if [ -n "$EXT4_FEATURES_DROPPED" ]; then
-
-            EXT4_TRAITS_ORIGIN="from the original image, without the unsupported ones"
-            log_warn "The mkfs.ext4 of this PC does not support these ext4 features of the original image, they are left out: $EXT4_FEATURES_DROPPED"
-
-        fi
 
     else
 
@@ -1049,6 +1043,16 @@ choose_ext4_traits() {
         log_debug "Variable [EXT4_FEATURES] = '$EXT4_FEATURES'"
         log_debug "Variable [EXT4_BLOCK_SIZE] = '$EXT4_BLOCK_SIZE'"
         log_debug "Variable [EXT4_INODE_SIZE] = '$EXT4_INODE_SIZE'"
+
+    fi
+
+    # Both profiles are checked: an older PC never stops the repacker because of a feature
+    probe_ext4_features
+
+    if [ -n "$EXT4_FEATURES_DROPPED" ]; then
+
+        EXT4_TRAITS_ORIGIN+=", without the unsupported ones"
+        log_warn "The mkfs.ext4 of this PC does not support these ext4 features, they are left out: $EXT4_FEATURES_DROPPED"
 
     fi
 
@@ -1149,22 +1153,35 @@ log_original_fstab() {
 
 }
 
-# Warns when the extraargs line of armbianEnv.txt has rootfstype or rootflags and the ROOT of the
-# original image is not ext4. The repacker never changes extraargs, so those options, set for the
-# old filesystem, would reach the kernel that boots the new ext4 ROOTFS.
+# Warns when armbianEnv.txt has rootflags or rootfstype and the ROOT of the original image is not
+# ext4: those options were set for the old filesystem and remove_foreign_rootargs takes them out.
 warn_foreign_rootargs() {
 
-    local line
+    local lines
 
     if [ "$SRC_ROOT_FSTYPE" = "ext4" ]; then
         return 0
     fi
 
-    line=$(grep -E '^[[:space:]]*extraargs=.*(rootfstype|rootflags)=' "$SRC_BOOT_DIR/armbianEnv.txt" 2>>"$LOG_FILE" | head -n 1)
+    lines=$(grep -E "$FOREIGN_ROOTARGS_REGEX" "$SRC_BOOT_DIR/armbianEnv.txt" 2>>"$LOG_FILE")
 
-    if [ -n "$line" ]; then
-        dialog_show_warning "The extraargs line of armbianEnv.txt has rootfstype or rootflags, set for $SRC_ROOT_FSTYPE:\n\n$line\n\nThe repacker never changes extraargs, so the kernel will receive these options when it boots the new ext4 ROOTFS. If the image does not boot, edit armbianEnv.txt on the BOOT partition." 16 70
+    if [ -n "$lines" ]; then
+        log_warn "armbianEnv.txt has rootflags or rootfstype set for $SRC_ROOT_FSTYPE, they will be removed: $lines"
+        dialog_show_warning "armbianEnv.txt has rootflags or rootfstype, set for $SRC_ROOT_FSTYPE:\n\n$lines\n\nThe new ROOTFS is ext4 and may not boot with them, so they will be removed from the new image. The other options are kept." 18 70
     fi
+
+}
+
+# Takes rootflags and rootfstype out of extraargs and extraboardargs (the last one on the kernel
+# command line wins, and ext4 refuses the options of other filesystems) and removes a rootflags
+# line, which a custom boot script could read. The other options of the lines are kept.
+# Arguments: $1 - armbianEnv.txt of the new image.
+remove_foreign_rootargs() {
+
+    sed -i -E \
+        -e '/^(extraargs|extraboardargs)=/{:a;s/(^[a-z]+=|[[:space:]])("?)(rootflags|rootfstype)=("[^"]*"|[^[:space:]"]*)/\1\2/;ta}' \
+        -e '/^rootflags=/d' \
+        "$1" >> "$LOG_FILE" 2>&1
 
 }
 
@@ -1289,6 +1306,9 @@ list_loop_mounts() {
     local mp
 
     for loop in "$@"; do
+
+        # An empty name would match every source that starts with "p" (proc, pstore)
+        [ -n "$loop" ] || continue
 
         findmnt -rn -o SOURCE,TARGET 2>/dev/null \
             | awk -v l="$loop" '$1 == l || index($1, l "p") == 1 {print $1, $2}'
@@ -2595,6 +2615,13 @@ rootdev=UUID=$NEW_UUID_ROOT
 rootfstype=ext4
 EOF
 dialog_assert_exit_status "Error: cannot write rootdev to armbianEnv.txt."
+
+# Kernel options of the old root filesystem: only when the ROOT is converted to ext4
+if [ "$SRC_ROOT_FSTYPE" != "ext4" ]; then
+    log "Removing rootflags and rootfstype of the old filesystem from armbianEnv.txt"
+    remove_foreign_rootargs "$ARMBIAN_ENV_FILE"
+    dialog_assert_exit_status "Error: cannot remove the old root options from armbianEnv.txt."
+fi
 
 log "armbianEnv.txt content after the change:"
 cat "$ARMBIAN_ENV_FILE" >> "$LOG_FILE"
