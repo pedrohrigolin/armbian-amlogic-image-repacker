@@ -232,6 +232,7 @@ Antes de criar qualquer arquivo, o repacker executa `rsync --dry-run --stats` co
 - **Limitações conhecidas:**
   - Ao converter o `ROOTFS` de `f2fs`, `xfs` ou `nilfs2` para `ext4`, o kernel/initramfs da imagem Armbian precisa ter suporte a `ext4` habilitado (padrão nos kernels oficiais do Armbian; kernels customizados sem `CONFIG_EXT4_FS` não iniciarão);
   - Sistemas `f2fs` e `nilfs2` montados em modo somente leitura (`losetup -r` + `mount -o ro`) são lidos a partir do seu último *checkpoint* gravado, sem replay de dados não comitados;
+  - Imagens que usam apenas `extlinux.conf`, sem `armbianEnv.txt`, são recusadas. SBCs Amlogic não foram testadas em hardware.  
   - A família Amlogic `GXBB` (`S905` de 1ª geração) e placas que exijam formatos de partição proprietários fora de MBR `FAT32 + ext4` podem demandar ajustes específicos de bootloader não cobertos por este script.
 
 ---
