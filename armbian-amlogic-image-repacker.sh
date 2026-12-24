@@ -18,12 +18,13 @@ fi
 # COMMAND CHECK
 # Every command the repacker needs is checked by name before anything is created. Many of them live
 # in sbin directories, which are missing from the PATH of a shell started with "su" (without "-"),
-# and the repacker would only notice it in the middle of the work. Not checked: coreutils, grep,
-# sed, findutils and the other packages that are always installed on Debian and Ubuntu.
+# and the repacker would only notice it in the middle of the work. Not checked: the rest of
+# coreutils (besides sha256sum and truncate), grep, sed, findutils and the other packages that are
+# always installed on Debian and Ubuntu.
 # Packages (Debian/Ubuntu): ncurses-bin, dialog, dosfstools, e2fsprogs, util-linux, fdisk,
 # diffutils, rsync and udev.
 # ------------------------------------------------------------------------------
-REQUIRED_COMMANDS=(awk blkid clear cmp dialog dmesg dumpe2fs e2fsck fdisk findmnt flock fsck.vfat losetup mkfs.ext4 mkfs.vfat mount rsync tput truncate udevadm umount)
+REQUIRED_COMMANDS=(awk blkid clear cmp dialog dmesg dumpe2fs e2fsck fdisk findmnt flock fsck.vfat losetup mkfs.ext4 mkfs.vfat mount rsync sha256sum tput truncate udevadm umount)
 
 MISSING_COMMANDS=()
 
@@ -46,7 +47,9 @@ fi
 # ------------------------------------------------------------------------------
 # SINGLE INSTANCE LOCK
 # Prevents two repackers from running at the same time (they would write the same output image).
-# Uses file descriptor 200 with flock for atomic locking.
+# Uses file descriptor 200 with flock for atomic locking. Because the lock is tied to the open file
+# descriptor rather than to the existence of LOCK_FILE on disk, the kernel releases it automatically
+# even if the process dies from SIGKILL or power loss.
 # ------------------------------------------------------------------------------
 LOCK_FILE="/tmp/armbian-amlogic-image-repacker.lock"
 
@@ -76,7 +79,7 @@ REPACKED_IMAGES_DIR="$SCRIPT_DIR/repacked-images"
 
 # ------------------------------------------------------------------------------
 # SESSION VARIABLES
-# Unique session ID based on PID to allow safe concurrent debugging.
+# Unique session ID based on PID, used to name the work directory of this session.
 # Work directory contains all mount points for this session.
 # ------------------------------------------------------------------------------
 SESSION_ID="armbian-amlogic-image-repacker-$$"
@@ -151,9 +154,9 @@ DEFAULT_ROOT_LABEL="ROOTFS"
 CHECK_DST_DIR="${WORK_DIR}/dry_run_dst"
 
 # Lines of armbianEnv.txt that carry kernel options of the root filesystem
-FOREIGN_ROOTARGS_REGEX='^(extraargs|extraboardargs)=(|"|.*[[:space:]]"?)(rootflags|rootfstype)=|^rootflags='
+FOREIGN_ROOTARGS_REGEX='^[[:space:]]*(extraargs|extraboardargs)=(|"|.*[[:space:]]"?)(rootflags|rootfstype)=|^[[:space:]]*rootflags='
 
-# Facts about the original image, filled by the functions of section 7. Empty until then
+# Facts about the original image, filled by section 6, section 7 and the main flow. Empty until then
 SRC_PTTYPE=""
 SRC_PARTS=""
 SRC_P1_START=""
@@ -227,50 +230,67 @@ LOG_FILE="$LOG_DIR/armbian-repacker_$(date +%Y%m%d_%H%M%S).log"
 LOG_KEEP=10
 
 # Writes an informational message with a timestamp to LOG_FILE.
+# Uses printf '%s' so backslashes in file paths or external config lines are logged literally.
 # Arguments: $1 - message text.
+# Globals read: LOG_FILE.
+# Returns: exit status of printf.
 log() {
-    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO]  $1" >> "$LOG_FILE"
+    printf '[%s] [INFO]  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE"
 }
 
-# Writes a debug message with a timestamp to LOG_FILE.
+# Writes a debug message with a timestamp to LOG_FILE for command traces and internal state dumps.
 # Arguments: $1 - message text.
+# Globals read: LOG_FILE.
+# Returns: exit status of printf.
 log_debug() {
-    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] $1" >> "$LOG_FILE"
+    printf '[%s] [DEBUG] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE"
 }
 
-# Writes an error message with a timestamp to LOG_FILE.
+# Writes an error message with a timestamp to LOG_FILE without exiting (callers decide whether to
+# abort via dialog_throw_error or recover).
 # Arguments: $1 - message text.
+# Globals read: LOG_FILE.
+# Returns: exit status of printf.
 log_error() {
-    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] $1" >> "$LOG_FILE"
+    printf '[%s] [ERROR] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE"
 }
 
-# Writes a warning message with a timestamp to LOG_FILE.
+# Writes a warning message with a timestamp to LOG_FILE for non-fatal anomalies, fallbacks, or
+# user cancellations.
 # Arguments: $1 - message text.
+# Globals read: LOG_FILE.
+# Returns: exit status of printf.
 log_warn() {
-    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [WARN]  $1" >> "$LOG_FILE"
+    printf '[%s] [WARN]  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE"
 }
 
-# Logs a variable name, value and whether it is set or empty.
+# Logs a variable name, value and whether it is set or empty via Bash indirect expansion (${!var_name}).
 # Arguments: $1 - name of a variable available in the current shell.
+# Globals read: LOG_FILE, plus the variable named by $1.
+# Returns: exit status of printf.
 log_var() {
     local var_name="$1"
     local var_value="${!var_name}"
     local var_status="SET"
     [ -z "$var_value" ] && var_status="EMPTY"
-    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] VAR: $var_name = '$var_value' [$var_status]" >> "$LOG_FILE"
+    printf "[%s] [DEBUG] VAR: %s = '%s' [%s]\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$var_name" "$var_value" "$var_status" >> "$LOG_FILE"
 }
 
 # Writes a visual separator and title for a major phase to LOG_FILE.
 # Arguments: $1 - section title.
+# Globals read: LOG_FILE.
+# Returns: exit status of the last echo.
 log_header() {
     echo -e "\n================================================================================" >> "$LOG_FILE"
-    echo -e "   $1" >> "$LOG_FILE"
+    printf '   %s\n' "$1" >> "$LOG_FILE"
     echo -e "================================================================================\n" >> "$LOG_FILE"
 }
 
 # Creates LOG_DIR and removes the oldest logs, so that the log of this session makes LOG_KEEP.
-# Only regular files with the name pattern of the repacker are touched.
-# Returns 1 when LOG_DIR cannot be created.
+# Only regular files with the name pattern of the repacker are touched (symlinks are skipped). Must
+# run before LOG_FILE for the current session is created, so LOG_KEEP - 1 previous logs remain.
+# Globals read: LOG_DIR, LOG_KEEP.
+# Returns: 0 on success; 1 when LOG_DIR cannot be created.
 log_rotate() {
 
     local entry
@@ -300,18 +320,22 @@ log_rotate() {
 # Pure helpers with no state: sizes, durations and text.
 # ==============================================================================
 
-# Formats seconds as "HH:MM:SS".
-# Arguments: $1 - seconds.
+# Formats an elapsed duration in seconds as "HH:MM:SS" for session timing summaries.
+# Arguments: $1 - non-negative integer number of seconds.
+# Outputs: "HH:MM:SS" string on stdout.
+# Returns: 0.
 format_hms() {
 
     printf '%02d:%02d:%02d' $(( $1 / 3600 )) $(( $1 % 3600 / 60 )) $(( $1 % 60 ))
 
 }
 
-# Formats a byte count using IEC units and a byte suffix.
+# Formats a byte count using binary IEC units (KiB, MiB, GiB...) and a byte suffix so displayed
+# sizes match the binary units used by partitioning and BOOTSIZE.
 # Arguments: $1 - non-negative byte count.
-# Output: a formatted value such as "1.5GiB"; falls back to "<bytes> bytes" when numfmt cannot
-# format the value.
+# Outputs: a formatted value such as "1.5GiB" on stdout; falls back to "<bytes> bytes" when numfmt
+# cannot format the value.
+# Returns: 0.
 fmt_bytes() {
 
     numfmt --to=iec-i --suffix=B --round=nearest --format=%.1f "$1" 2>/dev/null || echo "$1 bytes"
@@ -340,8 +364,13 @@ TERMINAL_SIZE_WARNED=0
 
 # Measures the terminal and sets TERMINAL_ROWS and TERMINAL_COLS. stty reads the terminal of stdin, and
 # /dev/tty covers a stdin that was redirected. A size is accepted only when both numbers are positive
-# (a serial console often reports 0 0). When nothing works, the fallback size is set, the failure is
-# logged (only once per run, the size is measured again at every call) and 1 is returned.
+# (a serial console often reports 0 0); the 10# prefix prevents leading zeros from being parsed as octal.
+# When nothing works, the fallback size is set, the failure is logged (only once per run, the size is
+# measured again at every call so terminal resizes take effect) and 1 is returned.
+# Globals read: LINES, COLUMNS, TERMINAL_FALLBACK_ROWS, TERMINAL_FALLBACK_COLS, TERMINAL_SIZE_WARNED,
+#               LOG_FILE.
+# Globals modified: TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_SIZE_WARNED.
+# Returns: 0 when a positive terminal size was measured; 1 when falling back to defaults.
 get_terminal_size() {
 
     local method
@@ -394,9 +423,15 @@ get_terminal_size() {
 # had to be reduced, the list is reduced in the same proportion (never below 1 line). With auto, the list
 # is the height of the dialog minus 8, as in the build script of Armbian; a number is also kept within it
 # when the height is auto.
-# Arguments: $1 - height; $2 - width; $3 - height of the list (optional).
 # Sets DIALOG_SIZE (array): height, width and, when a third value was given, the height of the list.
-# Use it as "${DIALOG_SIZE[@]}" right after the call.
+# Use it as "${DIALOG_SIZE[@]}" right after the call. Must be called in the current shell (never inside
+# a $(...) subshell), otherwise DIALOG_SIZE and TERMINAL_SIZE_WARNED updates would be lost.
+# Arguments: $1 - height; $2 - width; $3 - height of the list (optional).
+# Globals read: DIALOG_MARGIN_ROWS, DIALOG_MARGIN_COLS, DIALOG_MIN_ROWS, DIALOG_MIN_COLS,
+#               TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_FALLBACK_ROWS, TERMINAL_FALLBACK_COLS,
+#               TERMINAL_SIZE_WARNED, LOG_FILE.
+# Globals modified: DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_SIZE_WARNED.
+# Returns: 0.
 dialog_size() {
 
     local -a requested=("${1:-}" "${2:-}" "${3:-}")
@@ -528,10 +563,14 @@ ORIGINAL_LOG_LEVEL=$(awk '{print $1}' /proc/sys/kernel/printk 2>/dev/null)
 # ------------------------------------------------------------------------------
 # CLEANUP FUNCTION
 # Unmounts all partitions, detaches the loop devices and removes the work directory.
-# Called on exit (trap). Uses lazy unmount (-l) as fallback for stubborn mounts. The work directory
-# is removed with --one-file-system: a mount that is still there is never entered, so the content
-# of an image can never be deleted by this step. The loop devices are cleared after they are
-# detached, so a second call finds nothing to do.
+# Called on exit (trap) and after verify_new_filesystems on the success path. Uses lazy unmount (-l)
+# as fallback for stubborn mounts during error recovery. The work directory is removed with
+# --one-file-system: a mount that is still there is never entered, so the content of an image can
+# never be deleted by this step. The loop devices are cleared after they are detached, so a second
+# call finds nothing to do (idempotent).
+# Globals read: WORK_DIR, MNT_TGT_ROOT, MNT_TGT_BOOT, MNT_SRC_ROOT, MNT_SRC_BOOT, LOG_FILE.
+# Globals modified: LOOP_TGT, LOOP_SRC (reset to empty strings once detached).
+# Returns: 0.
 # ------------------------------------------------------------------------------
 cleanup_mounts() {
 
@@ -561,8 +600,15 @@ cleanup_mounts() {
 
 }
 
-# Cleans up mounts and loop devices, removes the incomplete image, restores the terminal and exits
-# with the status that triggered the EXIT, INT, TERM or HUP trap.
+# Cleans up mounts and loop devices, removes the incomplete image, restores the terminal and kernel
+# console log level, and exits with the status ($?) that triggered the EXIT, INT, TERM or HUP trap.
+# Prints LOG_FILE only when it exists on disk, so an early failure before log creation never points
+# to a missing file.
+# Globals read: BACKTITLE, IMAGE_IN_PROGRESS, SCRIPT_START, THEME, ORIGINAL_LOG_LEVEL, EXIT_NOTE,
+#               LOG_FILE, WORK_DIR, MNT_TGT_ROOT, MNT_TGT_BOOT, MNT_SRC_ROOT, MNT_SRC_BOOT.
+# Globals modified: LOOP_TGT, LOOP_SRC, EXIT_NOTE, DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS,
+#                   TERMINAL_SIZE_WARNED.
+# Aborts: always terminates the process with the exit status ($?) that triggered the trap.
 on_exit() {
 
     local rc=$?
@@ -616,7 +662,7 @@ on_exit() {
 
     [ -n "$EXIT_NOTE" ] && echo "$EXIT_NOTE"
 
-    echo "Log of this session: $LOG_FILE"
+    [ -f "$LOG_FILE" ] && echo "Log of this session: $LOG_FILE"
 
     exit "$rc"
 
@@ -648,8 +694,13 @@ DIALOG_WARNING_WIDTH=64
 DIALOG_CONFIRM_HEIGHT=12
 DIALOG_CONFIRM_WIDTH=64
 
-# Shows an error dialog and ends the repacker with status 1 (on_exit does the cleanup).
+# Shows an error dialog and ends the repacker with status 1 (on_exit does the cleanup and removes
+# IMAGE_IN_PROGRESS when set). Must be called outside $(...) command substitutions so exit 1
+# terminates the main shell rather than only a subshell.
 # Arguments: $1 - message text; $2 - height (optional); $3 - width (optional).
+# Globals read: DIALOG_ERROR_HEIGHT, DIALOG_ERROR_WIDTH, BACKTITLE, LOG_FILE (plus dialog_size globals).
+# Globals modified: DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_SIZE_WARNED.
+# Aborts: always exits the script with status 1.
 dialog_throw_error() {
 
     local message="$1"
@@ -673,6 +724,11 @@ dialog_throw_error() {
 # Ends the repacker with an error dialog when the previous command failed. It must be the first
 # thing that runs after that command, because it reads its exit status ($?) before anything else.
 # Arguments: $1 - message text; $2 - height (optional); $3 - width (optional).
+# Globals read: $? of the preceding command, LOG_FILE, DIALOG_ERROR_HEIGHT, DIALOG_ERROR_WIDTH,
+#               BACKTITLE.
+# Globals modified: DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_SIZE_WARNED (on failure).
+# Returns: 0 when the preceding command exited with 0.
+# Aborts: exits the script with status 1 via dialog_throw_error when the preceding command failed.
 dialog_assert_exit_status() {
 
     local status=$?
@@ -689,8 +745,11 @@ dialog_assert_exit_status() {
 
 }
 
-# Shows a message while a step runs; it does not wait for a key.
+# Shows a non-blocking status box (--infobox) while a long step runs; it does not wait for a key.
 # Arguments: $1 - message text; $2 - height (optional); $3 - width (optional).
+# Globals read: DIALOG_WAIT_HEIGHT, DIALOG_WAIT_WIDTH, BACKTITLE, LOG_FILE (plus dialog_size globals).
+# Globals modified: DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_SIZE_WARNED.
+# Returns: exit status of dialog.
 dialog_show_wait() {
 
     local message="$1"
@@ -708,8 +767,12 @@ dialog_show_wait() {
 
 }
 
-# Shows a warning dialog and waits for OK.
+# Shows a yellow warning dialog (--colors with \Z3...\Zn) and waits for OK without aborting.
 # Arguments: $1 - message text; $2 - height (optional); $3 - width (optional).
+# Globals read: DIALOG_WARNING_HEIGHT, DIALOG_WARNING_WIDTH, BACKTITLE, LOG_FILE (plus dialog_size
+#               globals).
+# Globals modified: DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_SIZE_WARNED.
+# Returns: exit status of dialog.
 dialog_show_warning() {
 
     local message="$1"
@@ -729,11 +792,14 @@ dialog_show_warning() {
 
 }
 
-# Asks a question with two buttons and waits for the answer. Returns 0 when the first button is
-# chosen, and 1 for the second one or for Esc.
+# Asks a question with two buttons and waits for the answer.
 # Arguments: $1 - message text; $2 - label of the first button; $3 - label of the second button;
 # $4 - height (optional); $5 - width (optional); $6 - "no" to make the second button the default
 # one (optional).
+# Globals read: DIALOG_CONFIRM_HEIGHT, DIALOG_CONFIRM_WIDTH, BACKTITLE, LOG_FILE (plus dialog_size
+#               globals).
+# Globals modified: DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_SIZE_WARNED.
+# Returns: 0 when the first button is chosen; 1 for the second button or Esc.
 dialog_confirm() {
 
     local message="$1"
@@ -769,10 +835,14 @@ dialog_confirm() {
 
 }
 
-# Like dialog_confirm, with a middle button. Returns 0 for the first button, 2 for the middle one, and
-# 1 for the last one or for Esc.
+# Like dialog_confirm, with a middle button (--extra-button, whose dialog exit status 3 is mapped
+# to return code 2).
 # Arguments: $1 - message text; $2, $3, $4 - labels of the first, middle and last buttons;
 # $5 - height (optional); $6 - width (optional).
+# Globals read: DIALOG_CONFIRM_HEIGHT, DIALOG_CONFIRM_WIDTH, BACKTITLE, LOG_FILE (plus dialog_size
+#               globals).
+# Globals modified: DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_SIZE_WARNED.
+# Returns: 0 for the first button, 2 for the middle one, and 1 for the last one or for Esc.
 dialog_confirm_extra() {
 
     local message="$1"
@@ -817,8 +887,14 @@ dialog_confirm_extra() {
 # repacker with an error when a type is not one the repacker can read. With one partition it is the
 # ROOT (with /boot inside it). With two partitions the first is the BOOT (ext2, ext4 or vfat) and the
 # second is the ROOT. The ROOT can be ext4, f2fs, xfs or nilfs2. The image has to be attached already
-# (LOOP_SRC): the types are detected on the partition nodes, so the image is attached only once,
-# read-only, and never changed.
+# (LOOP_SRC): the types are detected on the partition nodes with blkid -p (low-level superblock
+# probe, bypassing the blkid cache so recycled loop device numbers never return stale types), so the
+# image is attached only once, read-only, and never changed.
+# Globals read: SRC_PARTS, LOOP_SRC, LOG_FILE.
+# Globals modified: SRC_BOOT_DEV, SRC_ROOT_DEV, SRC_ROOT_FSTYPE, SRC_BOOT_FSTYPE.
+# Returns: 0 when all expected partition nodes exist and have supported filesystems.
+# Aborts: exits with status 1 via dialog_throw_error if a partition node is missing or a filesystem
+#         type is unsupported.
 read_source_filesystems() {
 
     if [ "$SRC_PARTS" -eq 2 ]; then
@@ -875,16 +951,23 @@ read_source_filesystems() {
 
 # ==============================================================================
 # 7. IMAGE GUARDS, SOURCE ANALYSIS AND SPACE CHECK
-# Read the facts of the original image and measure what has to be copied. They set the globals
-# declared at the top (SRC_*, EXT4_*, *_BYTES) and are called outside $( ), so that an error ends
-# the repacker through dialog_throw_error. They need the original image attached (LOOP_SRC) and
-# mounted read-only (MNT_SRC_ROOT, and MNT_SRC_BOOT when the original has a separate /boot).
+# Read the facts of the original image, guard images in use, measure what has to be copied, and
+# verify unmounting and new filesystems at completion. Functions here set the globals declared at the
+# top (SRC_*, EXT4_*, *_BYTES) and are called outside $( ), so that an error ends the repacker
+# through dialog_throw_error. Each docblock states whether the function operates on the image file,
+# the attached read-only loop devices, or the mounted partitions.
 # ==============================================================================
 
 # Reads the type of the partition table, the number of partitions and the start sector of the first
 # partition of the original image, and checks that the image is inside the scope of the repacker: an
 # MBR (dos) table with one or two partitions and 512-byte sectors. The lowest start is used in case
-# the table is out of order.
+# the table is out of order. Runs directly on ORIGINAL_IMAGE before losetup, and filters fdisk output
+# to numeric tokens so trailing diagnostic warnings are never counted as extra partitions.
+# Globals read: ORIGINAL_IMAGE, LOG_FILE.
+# Globals modified: SRC_PTTYPE, SRC_PARTS, SRC_P1_START.
+# Returns: 0 when the partition table is within scope.
+# Aborts: exits with status 1 via dialog_throw_error if PTTYPE is not "dos", partition count is not
+#         1 or 2, start sector cannot be parsed, or logical/physical sector size is not 512 bytes.
 read_source_layout() {
 
     local starts
@@ -920,8 +1003,10 @@ read_source_layout() {
 }
 
 # Tells if the output of dumpe2fs -h has the needs_recovery feature: the filesystem was not cleanly
-# unmounted and its journal was not replayed.
+# unmounted and its journal was not replayed. Accepts captured text so callers do not run dumpe2fs
+# twice on the same device.
 # Arguments: $1 - the output of dumpe2fs -h.
+# Returns: 0 if "needs_recovery" is present; 1 otherwise.
 needs_journal_recovery() {
 
     local info="$1"
@@ -934,8 +1019,14 @@ needs_journal_recovery() {
 # and the inode size. The new ROOTFS is created with exactly these, so that it never has a feature
 # that the original image does not have (the defaults of mkfs.ext4 change with the version of
 # e2fsprogs of the PC, and a kernel that does not know a feature cannot mount the filesystem).
-# Features that only mean "the filesystem is in use" are not features to create.
+# Features that only mean "the filesystem is in use" (needs_recovery, orphan_present, journal_dev,
+# recover) are stripped because mkfs.ext4 cannot or must not create a fresh filesystem with them.
 # Arguments: $1 - the partition device (e.g. the ROOT of the original image).
+# Globals read: LOG_FILE.
+# Globals modified: EXT4_FEATURES, EXT4_BLOCK_SIZE, EXT4_INODE_SIZE.
+# Returns: 0 on success.
+# Aborts: exits with status 1 via dialog_throw_error if the filesystem needs journal recovery or if
+#         features, block size, or inode size cannot be read.
 read_ext4_traits() {
 
     local dev="$1"
@@ -970,7 +1061,11 @@ read_ext4_traits() {
 # does not stop the repacker. mkfs.ext4 -n validates a feature set on an empty sparse file without
 # formatting it. Some features only work with others (resize_inode needs sparse_super...), so the
 # features are added one by one, in as many rounds as needed until a round adds nothing.
-# Changes EXT4_FEATURES and fills EXT4_FEATURES_DROPPED.
+# Globals read: WORK_DIR, EXT4_FEATURES, EXT4_BLOCK_SIZE, EXT4_INODE_SIZE, LOG_FILE.
+# Globals modified: EXT4_FEATURES, EXT4_FEATURES_DROPPED.
+# Returns: 0 when at least one feature is accepted.
+# Aborts: exits with status 1 via dialog_throw_error if the sparse probe file cannot be created or
+#         if mkfs.ext4 rejects every feature.
 probe_ext4_features() {
 
     local probe_file="$WORK_DIR/ext4_probe.img"
@@ -1023,7 +1118,14 @@ probe_ext4_features() {
 
 # Chooses the ext4 traits of the new ROOTFS. When the ROOT of the original image is ext4 they are the
 # ones of that image (read_ext4_traits, which also refuses an image that needs journal recovery).
-# For any other filesystem there is nothing to copy and the conservative profile is used.
+# For any other filesystem there is nothing to copy and the conservative profile is used. Both paths
+# run probe_ext4_features so an older host e2fsprogs degrades cleanly before any image is created.
+# Globals read: SRC_ROOT_FSTYPE, SRC_ROOT_DEV, FALLBACK_EXT4_FEATURES, FALLBACK_EXT4_BLOCK_SIZE,
+#               FALLBACK_EXT4_INODE_SIZE, WORK_DIR, LOG_FILE.
+# Globals modified: EXT4_FEATURES, EXT4_FEATURES_DROPPED, EXT4_BLOCK_SIZE, EXT4_INODE_SIZE,
+#                   EXT4_TRAITS_ORIGIN.
+# Returns: 0 on success.
+# Aborts: exits with status 1 via dialog_throw_error if read_ext4_traits or probe_ext4_features fails.
 choose_ext4_traits() {
 
     if [ "$SRC_ROOT_FSTYPE" = "ext4" ]; then
@@ -1059,8 +1161,12 @@ choose_ext4_traits() {
 }
 
 # Ends the repacker with an error when the ext2/ext4 BOOT partition of the original image needs
-# journal recovery: a read-only mount cannot replay it, and a /boot read without it can miss files.
+# journal recovery: a read-only mount cannot replay it, and a /boot read without it can miss files
+# (an ext2 partition upgraded with a journal can carry needs_recovery too).
 # Arguments: $1 - the BOOT partition device.
+# Globals read: LOG_FILE.
+# Returns: 0 when no journal recovery is pending.
+# Aborts: exits with status 1 via dialog_throw_error if needs_recovery is set.
 assert_boot_clean() {
 
     local dev="$1"
@@ -1078,6 +1184,10 @@ assert_boot_clean() {
 # Partition (a FAT partition with an EFI directory). Those images are for UEFI machines and keep
 # /boot inside the ROOT: the repacker supports ARM images with an MBR and an armbianEnv.txt only.
 # It uses SRC_BOOT_FSTYPE and SRC_BOOT_DIR, so the BOOT partition has to be mounted already.
+# Globals read: SRC_BOOT_FSTYPE, SRC_BOOT_DIR.
+# Returns: 0 when the boot partition is not an EFI System Partition.
+# Aborts: exits with status 1 via dialog_throw_error when SRC_BOOT_FSTYPE is "vfat" and
+#         "$SRC_BOOT_DIR/EFI" exists.
 assert_boot_not_esp() {
 
     if [ "$SRC_BOOT_FSTYPE" = "vfat" ] && [ -d "$SRC_BOOT_DIR/EFI" ]; then
@@ -1088,8 +1198,12 @@ assert_boot_not_esp() {
 
 # Ends the repacker with an error when the /boot of the original image has symbolic links that cannot
 # be copied right. The BOOT partition is FAT and cannot hold links, so rsync copies what each link
-# points to (-L). An absolute link would be followed on this PC and not in the image, and a broken
-# link has nothing to copy. The links of Armbian (Image, uInitrd, dtb...) are relative.
+# points to (-L). An absolute link (-lname '/*') would be followed on this PC and not in the image,
+# and a broken link (-xtype l) has nothing to copy. The links of Armbian (Image, uInitrd, dtb...)
+# are relative.
+# Globals read: SRC_BOOT_DIR, LOG_FILE.
+# Returns: 0 when every symlink in SRC_BOOT_DIR is relative and resolves to an existing target.
+# Aborts: exits with status 1 via dialog_throw_error if any absolute or dangling symlink is found.
 assert_boot_links() {
 
     local bad
@@ -1104,7 +1218,10 @@ assert_boot_links() {
 
 # Records in the log what the /etc/fstab of the original image declares for / and /boot, and whether
 # it matches the partitions that were found. Diagnosis only: the repacker writes a new fstab, so
-# nothing here ever stops it. Only UUID= and LABEL= can be checked on a PC.
+# nothing here ever stops it. Only UUID= and LABEL= can be checked on a PC (device paths like
+# /dev/mmcblk* refer to target hardware).
+# Globals read: MNT_SRC_ROOT, SRC_ROOT_DEV, SRC_BOOT_DEV, LOG_FILE.
+# Returns: 0 (never aborts).
 log_original_fstab() {
 
     local source
@@ -1155,6 +1272,12 @@ log_original_fstab() {
 
 # Warns when armbianEnv.txt has rootflags or rootfstype and the ROOT of the original image is not
 # ext4: those options were set for the old filesystem and remove_foreign_rootargs takes them out.
+# Standalone rootfstype= lines are not warned about because every non-ext4 Armbian image has one and
+# the standard rootdev/rootfstype rewrite already replaces it.
+# Globals read: SRC_ROOT_FSTYPE, FOREIGN_ROOTARGS_REGEX, SRC_BOOT_DIR, LOG_FILE (plus
+#               dialog_show_warning globals).
+# Globals modified: DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_SIZE_WARNED (when warning).
+# Returns: 0.
 warn_foreign_rootargs() {
 
     local lines
@@ -1174,20 +1297,27 @@ warn_foreign_rootargs() {
 
 # Takes rootflags and rootfstype out of extraargs and extraboardargs (the last one on the kernel
 # command line wins, and ext4 refuses the options of other filesystems) and removes a rootflags
-# line, which a custom boot script could read. The other options of the lines are kept.
+# line, which a custom boot script could read. The other options of the lines are kept; the sed
+# branch loop (:a ... ta) removes multiple occurrences on the same line.
 # Arguments: $1 - armbianEnv.txt of the new image.
+# Globals read: LOG_FILE.
+# Returns: exit status of sed (checked by the caller with dialog_assert_exit_status).
 remove_foreign_rootargs() {
 
     sed -i -E \
-        -e '/^(extraargs|extraboardargs)=/{:a;s/(^[a-z]+=|[[:space:]])("?)(rootflags|rootfstype)=("[^"]*"|[^[:space:]"]*)/\1\2/;ta}' \
-        -e '/^rootflags=/d' \
+        -e '/^[[:space:]]*(extraargs|extraboardargs)=/{:a;s/(^[[:space:]]*[a-z]+=|[[:space:]])("?)(rootflags|rootfstype)=("[^"]*"|[^[:space:]"]*)/\1\2/;ta}' \
+        -e '/^[[:space:]]*rootflags=/d' \
         "$1" >> "$LOG_FILE" 2>&1
 
 }
 
 # Adds to RSYNC_BOOT_OPTS what is left out of the copy of /boot, according to where it comes from:
 # the lost+found of an ext2/ext4 partition, or what Windows creates on a FAT partition. A /boot that
-# is inside the ROOT (SRC_BOOT_FSTYPE "none") needs nothing more.
+# is inside the ROOT (SRC_BOOT_FSTYPE "none") needs nothing more. Runs before measure_boot so the
+# dry-run measurement and the real rsync copy share the exact same options array.
+# Globals read: SRC_BOOT_FSTYPE, RSYNC_BOOT_EXCLUDES_EXT, RSYNC_BOOT_EXCLUDES_VFAT, LOG_FILE.
+# Globals modified: RSYNC_BOOT_OPTS.
+# Returns: 0.
 choose_boot_rsync_opts() {
 
     case "$SRC_BOOT_FSTYPE" in
@@ -1204,10 +1334,14 @@ choose_boot_rsync_opts() {
 }
 
 # Runs rsync with the given options plus --dry-run --stats against the empty CHECK_DST_DIR and prints
-# ONLY the summary lines. Returns the exit status of rsync (the pipeline would return grep's).
+# ONLY the summary lines. Returns the exit status of rsync via PIPESTATUS[0] (the pipeline would
+# otherwise return grep's). LC_ALL=C keeps the --stats labels in English regardless of host locale.
 # The size used is "Total transferred file size": it counts hard-linked files once, like the real
 # copy does. "Total file size" counts every link, and overestimates the space on images with many.
 # Arguments: $1 - source directory; the other arguments - rsync options.
+# Globals read: CHECK_DST_DIR, LOG_FILE.
+# Outputs: "Number of files..." and "Total transferred file size..." lines on stdout.
+# Returns: exit status of rsync.
 rsync_dry_run_stats() {
 
     local src="$1"
@@ -1224,8 +1358,13 @@ rsync_dry_run_stats() {
 
 }
 
-# Measures the files that go to the BOOT partition (the /boot of the original image).
-# Sets: BOOT_USED_BYTES.
+# Measures the files that go to the BOOT partition (the /boot of the original image), using the
+# already finalized RSYNC_BOOT_OPTS so dereferenced symlink targets (-L) are counted and excluded
+# metadata folders are ignored.
+# Globals read: RSYNC_BOOT_OPTS, SRC_BOOT_DIR, CHECK_DST_DIR, LOG_FILE.
+# Globals modified: BOOT_USED_BYTES.
+# Returns: 0 on success.
+# Aborts: exits with status 1 via dialog_throw_error if rsync fails or BOOT_USED_BYTES cannot be parsed.
 measure_boot() {
 
     local stats
@@ -1253,9 +1392,13 @@ measure_boot() {
 }
 
 # Measures the files that go to the ROOTFS partition (everything except /boot) and the space the
-# partition needs for them: the data, an allowance for block rounding per file and per directory, and
-# the headroom that must stay free.
-# Sets: ROOT_USED_BYTES and ROOT_NEED_BYTES.
+# partition needs for them: the data, an allowance for block rounding per file and per directory
+# (small files still occupy whole filesystem blocks on ext4), and the headroom that must stay free.
+# Globals read: RSYNC_ROOT_OPTS, MNT_SRC_ROOT, CHECK_DST_DIR, WASTE_PER_FILE, WASTE_PER_DIR,
+#               ROOT_HEADROOM_BYTES, LOG_FILE.
+# Globals modified: ROOT_USED_BYTES, ROOT_NEED_BYTES.
+# Returns: 0 on success.
+# Aborts: exits with status 1 via dialog_throw_error if rsync fails or ROOT_USED_BYTES cannot be parsed.
 measure_root() {
 
     local stats
@@ -1297,8 +1440,12 @@ measure_root() {
 
 # Prints one "<mountpoint length>\t<device>\t<mountpoint>" line for every mount of the given loop
 # devices and of their partitions, deepest mountpoint first so that nested mounts are released in the
-# right order. A device mounted in N places yields N lines. Prints nothing when none is mounted.
-# Arguments: the loop devices.
+# right order. Matching "l" followed by "p" (partitions) or "[" (bind mounts and subvolumes mounted
+# directly on an unpartitioned loop device) also prevents "/dev/loop1" from matching "/dev/loop10".
+# A device mounted in N places yields N lines. Prints nothing when none is mounted.
+# Arguments: $@ - loop device paths (e.g. /dev/loop0).
+# Outputs: tab-separated "<length>\t<device>\t<mountpoint>" lines on stdout, sorted longest first.
+# Returns: 0.
 list_loop_mounts() {
 
     local loop
@@ -1311,7 +1458,7 @@ list_loop_mounts() {
         [ -n "$loop" ] || continue
 
         findmnt -rn -o SOURCE,TARGET 2>/dev/null \
-            | awk -v l="$loop" '$1 == l || index($1, l "p") == 1 {print $1, $2}'
+            | awk -v l="$loop" '$1 == l || index($1, l "p") == 1 || index($1, l "[") == 1 {print $1, $2}'
 
     done | while read -r dev mp; do
 
@@ -1325,8 +1472,12 @@ list_loop_mounts() {
 }
 
 # Prints the processes that use a mount point (as current directory, executable, open file or
-# mapped file), one "<pid> (<name>)" per line.
+# mapped file), one "<pid> (<name>)" per line. Scans /proc directly so optional packages like lsof
+# or psmisc (fuser) are not required, and requires either an exact match or a trailing "/" so
+# sibling directories sharing a prefix (e.g. /mnt/img2 vs /mnt/img) do not false-match.
 # Arguments: $1 - mount point.
+# Outputs: "<pid> (<comm>)" lines on stdout.
+# Returns: 0.
 list_mount_holders() {
 
     local mp="$1"
@@ -1347,8 +1498,10 @@ list_mount_holders() {
 }
 
 # Unmounts a mount point. Never lazy or forced: that would leave the image busy and bring back the
-# late failures. Sets RELEASE_ERR to the error output and returns the exit code of umount.
+# late failures. LC_ALL=C keeps umount error diagnostics in English for dialogs and logs.
 # Arguments: $1 - mount point.
+# Globals modified: RELEASE_ERR (set to umount's combined stdout/stderr).
+# Returns: exit status of umount.
 release_mount() {
 
     RELEASE_ERR=$(LC_ALL=C umount "$1" 2>&1)
@@ -1357,10 +1510,17 @@ release_mount() {
 
 # Makes sure an image file is not attached to a loop device, and so not mounted. If it is, asks whether
 # to release it: every mount is unmounted (never lazy or forced) and the loop devices are detached. A
-# busy mount shows which processes hold it and lets the user close them and retry. The repacker never
-# works on an image that is not free: when it cannot be freed, it stops and the user does it.
-# The user choosing "Exit" ends the repacker with status 0.
+# busy mount shows which processes hold it and lets the user close them and retry. Queries losetup -j,
+# which matches by kernel backing inode so attachments created via symlinks or relative paths are also
+# found. The repacker never works on an image that is not free: when it cannot be freed within 20
+# passes (protecting against desktop automounters re-mounting immediately), it stops.
 # Arguments: $1 - image file; $2 - what the image is, for the messages.
+# Globals read: LOG_FILE (plus dialog_confirm and dialog_throw_error globals).
+# Globals modified: RELEASE_ERR, EXIT_NOTE, DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS,
+#                   TERMINAL_SIZE_WARNED.
+# Returns: 0 once no loop device is attached to $1.
+# Aborts: exits with status 0 when the user chooses "Exit"; exits with status 1 via dialog_throw_error
+#         if the image is still attached after 20 passes.
 ensure_image_free() {
 
     local file="$1"
@@ -1521,6 +1681,9 @@ ensure_image_free() {
 # automounter) WITHOUT the lazy fallback, retrying for a few seconds in case something still holds
 # one. If a mount stays, the image may not be clean, so the repacker stops (dialog_throw_error
 # removes the image).
+# Globals read: LOOP_TGT, LOOP_SRC, LOG_FILE.
+# Returns: 0 when all mounts of LOOP_TGT and LOOP_SRC have been cleanly unmounted.
+# Aborts: exits with status 1 via dialog_throw_error if any mount remains busy after 5 attempts.
 unmount_checked() {
 
     local attempt
@@ -1571,6 +1734,12 @@ unmount_checked() {
 }
 
 # Read-only check of the two filesystems of the finished image. Nothing is mounted at this point.
+# Runs before IMAGE_IN_PROGRESS is cleared so any filesystem corruption detected by fsck.vfat -n or
+# e2fsck -fn (-f forces a check even on a clean superblock; -n prevents writes) aborts and deletes
+# the defective image.
+# Globals read: LOOP_TGT, LOG_FILE.
+# Returns: 0 when both filesystems pass verification.
+# Aborts: exits with status 1 via dialog_assert_exit_status if either fsck check fails.
 verify_new_filesystems() {
 
     log "Checking the BOOT filesystem (fsck.vfat -n)"
@@ -1585,16 +1754,21 @@ verify_new_filesystems() {
 
 }
 
-# Prints the usable bytes of a BOOT partition.
+# Prints the usable bytes of a BOOT partition after reserving room for FAT tables and cluster slack.
 # Arguments: $1 - size of the partition in MiB.
+# Globals read: BOOT_USABLE_PERCENT.
+# Outputs: usable byte count on stdout.
+# Returns: 0.
 boot_usable_bytes() {
 
     echo $(( $1 * 1048576 * BOOT_USABLE_PERCENT / 100 ))
 
 }
 
-# Returns 0 when the /boot of the original image fits in a BOOT partition of the given size.
+# Checks whether the /boot of the original image fits in a BOOT partition of the given size.
 # Arguments: $1 - size of the partition in MiB.
+# Globals read: BOOT_USED_BYTES, BOOT_USABLE_PERCENT.
+# Returns: 0 when BOOT_USED_BYTES fits within the usable capacity; 1 otherwise.
 boot_fits() {
 
     [ "$BOOT_USED_BYTES" -le "$(boot_usable_bytes "$1")" ]
@@ -1607,8 +1781,11 @@ boot_fits() {
 # wrong and asks again, it never ends the repacker. Cancel ends it, like the other menus.
 # ==============================================================================
 
-# Prints a string without the spaces at its start and at its end.
+# Prints a string without the spaces at its start and at its end using pure Bash parameter expansion
+# (avoids spawning external processes inside dialog validation loops).
 # Arguments: $1 - the string.
+# Outputs: trimmed string on stdout.
+# Returns: 0.
 trim_spaces() {
 
     local text="$1"
@@ -1620,10 +1797,12 @@ trim_spaces() {
 
 }
 
-# Return 0 when the text is a valid label of the BOOT partition (FAT32: 11 characters at most) or of
-# the ROOTFS partition (ext4: 16 bytes at most). Only letters, digits, _ and - are accepted: they work in
-# both filesystems (mkfs.vfat rejects many other characters and mke2fs truncates long labels).
+# Checks whether the text is a valid label of the BOOT partition (FAT32: 1 to 11 ASCII characters).
+# Only letters, digits, _ and - are accepted: they work in both filesystems (mkfs.vfat rejects many
+# other characters and mke2fs truncates long labels). LC_ALL=C ensures [A-Za-z] matches ASCII letters
+# only, never locale-specific accented characters.
 # Arguments: $1 - the label.
+# Returns: 0 when valid; 1 otherwise.
 valid_boot_label() {
 
     local LC_ALL=C
@@ -1632,6 +1811,11 @@ valid_boot_label() {
 
 }
 
+# Checks whether the text is a valid label of the ROOTFS partition (ext4: 1 to 16 ASCII bytes).
+# LC_ALL=C guarantees 1 character equals 1 byte so labels never exceed ext4's 16-byte volume-name
+# field (which mke2fs would otherwise truncate silently).
+# Arguments: $1 - the label.
+# Returns: 0 when valid; 1 otherwise.
 valid_root_label() {
 
     local LC_ALL=C
@@ -1641,8 +1825,15 @@ valid_root_label() {
 }
 
 # Asks for the labels of the two partitions. Sets BOOT_LABEL and ROOT_LABEL, in the case the user
-# typed (Armbian itself uses lowercase labels). Reset puts the defaults back in the fields. Cancel
-# ends the repacker.
+# typed (Armbian itself uses lowercase labels). On validation error, keeps the user's current edits
+# in the form so fixing one field does not discard the other. Reset (dialog exit code 3) puts the
+# defaults back in the fields.
+# Globals read: DEFAULT_BOOT_LABEL, DEFAULT_ROOT_LABEL, BACKTITLE, LOG_FILE (plus dialog_size and
+#               dialog_show_warning globals).
+# Globals modified: BOOT_LABEL, ROOT_LABEL, EXIT_NOTE, DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS,
+#                   TERMINAL_SIZE_WARNED.
+# Returns: 0 when valid labels are accepted.
+# Aborts: exits with status 0 when the user cancels or presses Esc.
 ask_labels() {
 
     local boot="$DEFAULT_BOOT_LABEL"
@@ -1725,7 +1916,11 @@ ask_labels() {
 }
 
 # Prints the first free name for the new image when the default one is taken:
-# repacked_<name>_2.img, then _3, and so on.
+# repacked_<name>_2.img, then _3, and so on. Tests -L alongside -e because -e returns false on a
+# broken symlink, whose directory entry still exists and would block file creation.
+# Globals read: IMAGE_NAME, REPACKED_IMAGES_DIR.
+# Outputs: unused filename (basename with .img) on stdout.
+# Returns: 0.
 suggest_output_name() {
 
     local base="${IMAGE_NAME%.img}"
@@ -1743,8 +1938,14 @@ suggest_output_name() {
 
 }
 
-# Checks the name of the new image file. Sets NAME_ERROR to the reason when it is not valid.
+# Checks the name of the new image file. Counts UTF-8 bytes (wc -c) rather than characters because
+# Linux filesystems limit filenames to 255 bytes (NAME_MAX), and blocks path separators, control
+# characters, leading "." (hidden files, ".", ".."), leading "-" (CLI flag confusion), and existing
+# entries (including broken symlinks via -L).
 # Arguments: $1 - the file name (with .img).
+# Globals read: REPACKED_IMAGES_DIR.
+# Globals modified: NAME_ERROR (empty when valid, human-readable reason otherwise).
+# Returns: 0 when valid; 1 otherwise.
 validate_output_name() {
 
     local name="$1"
@@ -1772,8 +1973,14 @@ validate_output_name() {
 
 }
 
-# Asks for the name of the new image. Sets IMAGE. Reset puts the suggested name back in the field.
-# Returns 0 when a name was accepted and 1 when the user cancelled.
+# Asks for the name of the new image. Sets IMAGE. Reset (dialog exit code 3) puts the suggested
+# name back in the field. Unlike top-level menus, Cancel returns 1 instead of exiting so
+# resolve_output_image can return the user to the Replace / Rename / Exit prompt.
+# Globals read: IMAGE_NAME, REPACKED_IMAGES_DIR, BACKTITLE, LOG_FILE (plus dialog_size and
+#               dialog_show_warning globals).
+# Globals modified: IMAGE, NAME_ERROR, DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS,
+#                   TERMINAL_SIZE_WARNED.
+# Returns: 0 when a valid unused name was accepted; 1 when the user cancelled.
 ask_output_name() {
 
     local suggested
@@ -1852,8 +2059,14 @@ ask_output_name() {
 }
 
 # Settles what happens when the new image already exists: replace it (after making sure it is free) or
-# use another name. The file that is the original image itself, or a directory, cannot be replaced.
-# Sets IMAGE and REPLACE_EXISTING. Exit ends the repacker with status 0.
+# use another name. The file that is the original image itself (-ef compares device and inode, catching
+# symlinks, hard links, and bind mounts), or a directory, cannot be replaced.
+# Globals read: ORIGINAL_IMAGE, IMAGE_NAME, REPACKED_IMAGES_DIR, BACKTITLE, LOG_FILE.
+# Globals modified: IMAGE, REPLACE_EXISTING, NAME_ERROR, RELEASE_ERR, EXIT_NOTE, DIALOG_SIZE,
+#                   TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_SIZE_WARNED.
+# Returns: 0 once IMAGE points to a free new path or an existing file cleared for replacement.
+# Aborts: exits with status 0 when the user chooses "Exit" (here or inside ensure_image_free); exits
+#         with status 1 via ensure_image_free if an existing output image cannot be released.
 resolve_output_image() {
 
     local reason
@@ -1915,7 +2128,16 @@ resolve_output_image() {
 
 }
 
-# The last dialog, with everything that was chosen. Nothing is created before the user starts it.
+# The last dialog, with everything that was chosen. Nothing is created before the user starts it:
+# every step before this point only read the original image or ran dry-runs, so choosing Exit leaves
+# the filesystem untouched.
+# Globals read: OUTPUT_SIZE, P2_START, REPLACE_EXISTING, ORIGINAL_SIZE, SRC_ROOT_FSTYPE, SRC_PARTS,
+#               SRC_BOOT_FSTYPE, IMAGE_NAME, IMAGE, BOOT_MIB, BOOT_LABEL, BOOT_USED_BYTES,
+#               ROOT_LABEL, ROOT_USED_BYTES, EXT4_FEATURES_DROPPED, LOG_FILE (plus dialog_confirm
+#               globals).
+# Globals modified: EXIT_NOTE, DIALOG_SIZE, TERMINAL_ROWS, TERMINAL_COLS, TERMINAL_SIZE_WARNED.
+# Returns: 0 when the user chooses "Start".
+# Aborts: exits with status 0 when the user chooses "Exit" or presses Esc.
 show_review() {
 
     local root_size
@@ -1972,7 +2194,9 @@ show_review() {
 # From here on the script runs: only the functions above are used.
 # ==============================================================================
 
-log_rotate || { echo "CRITICAL ERROR: could not create the log directory $LOG_DIR."; exit 1; }
+# log_rotate runs before LOG_FILE is created so it prunes old logs down to LOG_KEEP - 1 first;
+# EXIT_NOTE carries any failure message across the screen clear in on_exit
+log_rotate || { EXIT_NOTE="CRITICAL ERROR: could not create the log directory $LOG_DIR."; exit 1; }
 
 echo "" > "$LOG_FILE"
 
@@ -2045,8 +2269,9 @@ rm -f -- "$WRITE_TEST"
 
 log_header "IMAGE DISCOVERY"
 
-# 2. Collect .img files into an array
-# We use a glob and a loop to build the (Tag Description) pairs
+# Collect .img files into an array of (Tag Description) pairs for dialog --menu.
+# find -print0 + sort -z via process substitution handles filenames with spaces or newlines, avoids
+# literal "*.img" expansion on an empty folder, and populates OPTIONS in the current shell.
 OPTIONS=()
 
 log "Scanning for .img files in $ORIGINAL_IMAGES_DIR"
@@ -2067,7 +2292,7 @@ if [ ${#OPTIONS[@]} -gt 0 ]; then
     log_debug "AVAILABLE_IMAGES: ${OPTIONS[*]}"
 fi
 
-# 3. Check if any images were found
+# Check if any images were found
 if [ ${#OPTIONS[@]} -eq 0 ]; then
     log_error "No .img files found in directory"
     dialog_throw_error "No .img files found in '$ORIGINAL_IMAGES_DIR'. Please add some images and try again."
@@ -2202,7 +2427,7 @@ fi
 # What the original fstab declares goes to the log
 log_original_fstab
 
-# Options for the old filesystem in extraargs are not changed: the user is told
+# Options for the old filesystem (rootflags/rootfstype) cannot stay on an ext4 ROOTFS: warn now, strip later
 warn_foreign_rootargs
 
 # The symbolic links of /boot become files on the FAT partition: bad links are found before the copy
@@ -2292,7 +2517,8 @@ log_header "IMAGE LAYOUT AND SIZE"
 IMAGE="$REPACKED_IMAGES_DIR/repacked_$IMAGE_NAME"
 log_debug "Variable [OUTPUT_IMAGE_PATH] = '$IMAGE'"
 
-# The first partition starts where it started in the original image, but never before sector 2048
+# The first partition starts where it started in the original image (preserving room for any SoC
+# bootloader stored before p1), but never before sector 2048 (1 MiB alignment)
 if [ "$SRC_P1_START" -gt 2048 ]; then
     P1_START="$SRC_P1_START"
 else
@@ -2319,6 +2545,8 @@ log "ROOT: needed=$ROOT_NEED_BYTES bytes | usable with the size of the original 
 
 if [ "$ROOT_NEED_BYTES" -gt "$ROOT_USABLE" ]; then
 
+    # Integer ceiling division: derive raw partition bytes from usable bytes, then round NEW_SIZE up
+    # to the next whole MiB (1,048,576 bytes)
     ROOT_CAPACITY_NEEDED=$(( (ROOT_NEED_BYTES * 100 + ROOT_USABLE_PERCENT - 1) / ROOT_USABLE_PERCENT ))
     NEW_SIZE=$(( P2_START * 512 + ROOT_CAPACITY_NEEDED ))
     NEW_SIZE=$(( (NEW_SIZE + 1048575) / 1048576 * 1048576 ))
@@ -2352,7 +2580,7 @@ if [ "$OUTPUT_SIZE" -gt "$MBR_MAX_BYTES" ]; then
 
 fi
 
-# A FAT filesystem cannot hold a file of 4 GiB or more
+# A FAT filesystem (reported as "msdos" by stat -f -c %T) cannot hold a file of 4 GiB (2^32 bytes) or more
 HOST_FS=$(stat -f -c %T "$REPACKED_IMAGES_DIR" 2>/dev/null)
 log_debug "Variable [HOST_FS] = '${HOST_FS:-<empty>}'"
 
@@ -2588,7 +2816,7 @@ log "BOOT UUID retrieved successfully: $NEW_UUID_BOOT"
 log "ROOT UUID retrieved successfully: $NEW_UUID_ROOT"
 
 # armbianEnv.txt: every rootdev and rootfstype line (commented ones included) is removed and the
-# new ones are appended at the end. The pattern is anchored, so extraargs is never touched
+# new ones are appended at the end. The pattern is anchored, so this step does not touch extraargs
 ROOT_ENTRY_REGEX='^[[:space:]]*#*[[:space:]]*(rootdev|rootfstype)'
 ARMBIAN_ENV_FILE="$MNT_TGT_BOOT/armbianEnv.txt"
 log_debug "Variable [ARMBIAN_ENV_FILE] = '$ARMBIAN_ENV_FILE'"
@@ -2639,6 +2867,8 @@ fi
 log "fstab content before the change:"
 cat "$FSTAB_FILE" >> "$LOG_FILE"
 
+# Same options as the installer: commit=120 is the journal commit interval that Armbian uses, and
+# umask=0077 leaves the files of the FAT32 /boot accessible to root only
 cat << EOF > "$FSTAB_FILE"
 # <file system> <mount point> <type> <options> <dump> <pass>
 tmpfs /tmp tmpfs defaults,nosuid 0 0
@@ -2665,6 +2895,13 @@ cleanup_mounts
 # The image is complete: from here on an exit does not remove it
 IMAGE_IN_PROGRESS=""
 
+# Computed after cleanup_mounts detaches LOOP_TGT (all buffers flushed, image bytes are final; chown
+# below only updates host inode metadata) and after IMAGE_IN_PROGRESS is cleared (an interrupt while
+# hashing a large image never deletes the already verified output)
+dialog_show_wait "Calculating the SHA-256 of the new image. Please wait..."
+
+IMAGE_SHA256=$(sha256sum "$IMAGE" 2>>"$LOG_FILE" | awk '{ print $1 }')
+
 # The repacker runs as root: the image and the log go back to the user who ran sudo
 if [[ "${SUDO_UID:-}" =~ ^[0-9]+$ ]] && [[ "${SUDO_GID:-}" =~ ^[0-9]+$ ]] && [ "$SUDO_UID" -ne 0 ]; then
 
@@ -2684,6 +2921,7 @@ log "You can find your repacked image at: $IMAGE"
     echo "Original Image: $ORIGINAL_IMAGE"
     echo "Original Layout: $SRC_PARTS partition(s), boot: $SRC_BOOT_FSTYPE, rootfs: $SRC_ROOT_FSTYPE"
     echo "Repacked Image: $IMAGE"
+    echo "Image SHA-256: ${IMAGE_SHA256:-N/A}"
     echo "Boot Partition Size: $BOOT_SIZE"
     echo "Boot Partition Label: $BOOT_LABEL"
     echo "Root Partition Label: $ROOT_LABEL"
@@ -2704,5 +2942,8 @@ dialog --backtitle "$BACKTITLE" \
     --ok-label "OK" \
     --msgbox "\nImage repacked successfully!\n\nOutput file:\n$IMAGE\n\nBoot UUID: ${NEW_UUID_BOOT:-N/A}\nRoot UUID: ${NEW_UUID_ROOT:-N/A}" \
     "${DIALOG_SIZE[@]}"
+
+# Printed by on_exit after the screen is cleared, where it can be copied
+EXIT_NOTE="Image: $IMAGE"$'\n'"SHA-256: ${IMAGE_SHA256:-N/A}"
 
 exit 0
