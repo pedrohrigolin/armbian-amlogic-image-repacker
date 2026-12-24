@@ -1098,6 +1098,57 @@ assert_boot_links() {
 
 }
 
+# Records in the log what the /etc/fstab of the original image declares for / and /boot, and whether
+# it matches the partitions that were found. Diagnosis only: the repacker writes a new fstab, so
+# nothing here ever stops it. Only UUID= and LABEL= can be checked on a PC.
+log_original_fstab() {
+
+    local source
+    local mount_point
+    local dev
+    local part
+    local tag
+    local value
+    local found
+
+    while read -r source mount_point _ || [ -n "$source" ]; do
+
+        if [[ "$source" == \#* ]]; then
+            continue
+        fi
+
+        case "$mount_point" in
+            /)      dev="$SRC_ROOT_DEV"; part="ROOT" ;;
+            /boot)  dev="$SRC_BOOT_DEV"; part="boot" ;;
+            *)      continue ;;
+        esac
+
+        if [ -z "$dev" ]; then
+            log_warn "Original fstab: $mount_point = $source (does NOT match: the original image has no boot partition)"
+            continue
+        fi
+
+        case "$source" in
+            UUID=*)   tag="UUID" ;;
+            LABEL=*)  tag="LABEL" ;;
+            *)        log "Original fstab: $mount_point = $source (not resolved)"; continue ;;
+        esac
+
+        value="${source#*=}"
+        value="${value//\"/}"
+        found=$(blkid -p -s "$tag" -o value "$dev" 2>>"$LOG_FILE")
+
+        # UUIDs are not case sensitive, labels are
+        if [ "$value" = "$found" ] || { [ "$tag" = "UUID" ] && [ "${value,,}" = "${found,,}" ]; }; then
+            log "Original fstab: $mount_point = $source (matches the $part partition)"
+        else
+            log_warn "Original fstab: $mount_point = $source (does NOT match: the $part partition has $tag '${found:-<none>}')"
+        fi
+
+    done < "$MNT_SRC_ROOT/etc/fstab"
+
+}
+
 # Warns when the extraargs line of armbianEnv.txt has rootfstype or rootflags and the ROOT of the
 # original image is not ext4. The repacker never changes extraargs, so those options, set for the
 # old filesystem, would reach the kernel that boots the new ext4 ROOTFS.
@@ -2118,12 +2169,18 @@ assert_boot_not_esp
 
 # The files the repacker has to rewrite: failing now costs seconds, failing later costs the whole copy
 if [ ! -f "$SRC_BOOT_DIR/armbianEnv.txt" ]; then
+    if [ "$SRC_PARTS" -eq 2 ] && [ -f "$MNT_SRC_ROOT/boot/armbianEnv.txt" ]; then
+        dialog_throw_error "Error: armbianEnv.txt is not in the first partition of the original image, but in /boot of the second one.\n\nWith 2 partitions, the repacker expects the first one to be /boot." 12 70
+    fi
     dialog_throw_error "Error: the original image has no /boot/armbianEnv.txt.\n\nIt does not look like an Armbian image for Amlogic devices."
 fi
 
 if [ ! -f "$MNT_SRC_ROOT/etc/fstab" ]; then
     dialog_throw_error "Error: the original image has no /etc/fstab."
 fi
+
+# What the original fstab declares goes to the log
+log_original_fstab
 
 # Options for the old filesystem in extraargs are not changed: the user is told
 warn_foreign_rootargs
