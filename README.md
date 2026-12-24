@@ -1,467 +1,294 @@
 # Armbian Amlogic Image Repacker
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Version](https://img.shields.io/badge/Version-v2.0.0-purple.svg)](https://github.com/pedrohrigolin/armbian-amlogic-image-repacker/releases/latest)
+[![License: GPL-2.0-or-later](https://img.shields.io/badge/License-GPL--2.0--or--later-blue.svg)](LICENSE)
 [![Shell Script](https://img.shields.io/badge/Shell_Script-Bash-green.svg)](https://www.gnu.org/software/bash/)
 [![Armbian](https://img.shields.io/badge/Armbian-Focused-orange.svg)](https://www.armbian.com/)
-[![AMLogic](https://img.shields.io/badge/AMLogic-S905X%2FX2%2FX3-blue.svg)](https://en.wikipedia.org/wiki/Amlogic)
-[![Version](https://img.shields.io/badge/Version-1.0-informational.svg)]()
+[![Amlogic](https://img.shields.io/badge/Amlogic-Focused-blue.svg)](https://en.wikipedia.org/wiki/Amlogic)
 
 > **Language / Idioma:** [English](README.en.md) | **[🟢 Português]**
 
-Script interativo para reempacotar imagens Armbian de partição única (ext4) para o formato dual partition (FAT32 + ext4) exigido pela grande maioria das TV Boxes AMLogic para realizar o boot.
+Ferramenta interativa em Bash (`dialog`) para reempacotar imagens do **Armbian** em um layout **MBR de partição dupla** — **`BOOT` em FAT32** + **`ROOTFS` em `ext4`** — exigido para inicialização na grande maioria dos dispositivos com **SoCs Amlogic** (especialmente TV Boxes com U-Boot de fábrica). Aceita imagens Armbian de **1 ou 2 partições** (com `BOOT` em `ext2`, `ext4` ou `vfat` e `ROOTFS` em `ext4`, `f2fs`, `xfs` ou `nilfs2`), preserva a área de boot original anterior à primeira partição e valida os sistemas de arquivos gerados antes de entregar a imagem final.
 
 **Autores:** [Pedro Rigolin](https://github.com/pedrohrigolin) e [Fábio Haruo](https://github.com/Haruo09)
 
-**Projeto:** Desenvolvido para o [Projeto TVBox](https://github.com/projetotvbox) do **Instituto Federal de São Paulo (IFSP)**, Campus Salto
+> [!NOTE]
+> **Quer apenas converter sua imagem agora?** Vá direto para [Como Usar (Guia Rápido)](#-como-usar-guia-rápido) e confira a tabela de [Entradas Aceitas e Recusadas](#-entradas-aceitas-e-recusadas-escopo). As seções seguintes detalham todas as alterações feitas na imagem, cálculos de espaço e garantias internas de integridade.
 
-> ⚠️ **Atenção:** O reempacotamento da imagem **torna o instalador padrão do Armbian incompatível** com o novo layout de partições. Para instalar o Armbian em dispositivos AMLogic a partir de uma imagem reempacotada, utilize o instalador desenvolvido especificamente para esse fim: [projetotvbox/armbian-install-amlogic](https://github.com/projetotvbox/armbian-install-amlogic)
+- **Por que existe:** as imagens oficiais do Armbian normalmente vêm em uma única partição `ext4` (ou com `/boot` separado em `ext2`/`ext4`, ou `ROOTFS` em `f2fs`/`xfs`/`nilfs2`), mas o U-Boot gravado de fábrica na maioria das TV Boxes Amlogic procura os scripts de inicialização (`aml_autoscript`, `s905_autoscript`, `boot.scr`) normalmente em uma **primeira partição FAT32 (`BOOT`)** dentro de uma tabela **MBR (`dos`)**.
+- **O que entra:** arquivo `.img` descomprimido do Armbian com tabela **MBR** (`512` bytes/setor), contendo **1 partição** (`ROOTFS` com `/boot` interno) ou **2 partições** (`BOOT` + `ROOTFS`), sem jamais modificar o arquivo original (sempre anexado e montado em modo somente leitura).
+- **O que sai:** uma nova imagem `.img` em `repacked-images/` com tabela **MBR**, área de boot pré-partição preservada e verificada byte a byte (`cmp`), **`p1` em FAT32** (`256 MiB` ou `512 MiB`) e **`p2` em `ext4`**, com `armbianEnv.txt` e `/etc/fstab` atualizados, verificada com `fsck.vfat` + `e2fsck` e acompanhada do hash **SHA-256** ao final.
+
+```mermaid
+flowchart LR
+    A["Imagem Armbian (.img)<br/>1 ou 2 partições MBR"] -->|"Análise read-only<br/>+ cálculo de espaço"| B["armbian-amlogic-image-repacker.sh"]
+    B -->|"Particionamento fdisk + cópia boot area<br/>+ rsync + fsck + SHA-256"| C["Nova imagem MBR (.img)<br/>p1: FAT32 (BOOT) + p2: ext4 (ROOTFS)"]
+```
+
+> [!WARNING]
+> **Incompatibilidade com o instalador oficial do Armbian (`armbian-install` / `nand-sata-install`):** o instalador padrão embutido no Armbian assume layout de partição única `ext4` e não suporta o formato de partição dupla gerado por este repacker. Para instalar uma imagem reempacotada na memória interna (**eMMC**) ou em outro disco de dispositivos Amlogic, utilize o instalador dedicado: **[pedrohrigolin/armbian-install-amlogic](https://github.com/pedrohrigolin/armbian-install-amlogic)**.
 
 ---
 
 ## 📑 Sumário
 
-- [📦 Sobre o Projeto TVBox](#-sobre-o-projeto-tvbox)
-- [🔍 Visão Geral](#-visão-geral)
-  - [🎯 O Problema e a Solução](#-o-problema-e-a-solução)
-  - [✨ Características](#-características)
-- [⚙️ Requisitos](#️-requisitos)
-  - [Hardware](#hardware)
-  - [Sistema Operacional](#sistema-operacional)
-  - [Dependências](#dependências)
-  - [Espaço em Disco](#espaço-em-disco)
-- [🚀 Como Usar](#-como-usar)
-  - [Estrutura de Diretórios](#estrutura-de-diretórios)
-  - [Executando o Script](#executando-o-script)
-  - [Fluxo de Operação](#fluxo-de-operação)
-- [🔧 Detalhes Técnicos](#-detalhes-técnicos)
-  - [Layout de Partições](#layout-de-partições)
-  - [Arquivos Configurados Automaticamente](#arquivos-configurados-automaticamente)
-- [⚠️ Considerações sobre Tamanho da Imagem](#️-considerações-sobre-tamanho-da-imagem)
-  - [Por Que o Tamanho é Mantido](#por-que-o-tamanho-é-mantido)
-  - [Como Verificar o Espaço Disponível](#como-verificar-o-espaço-disponível)
-  - [Como Redimensionar se Necessário](#como-redimensionar-se-necessário)
-- [📋 Logs](#-logs)
-- [🔧 Troubleshooting](#-troubleshooting)
-- [👥 Contribuidores](#-contribuidores)
-- [📄 Licença](#-licença)
-- [⚠️ Aviso Legal](#️-aviso-legal)
+- [🚀 Como Usar (Guia Rápido)](#-como-usar-guia-rápido)
+  - [Requisitos](#requisitos)
+  - [Estrutura de diretórios](#estrutura-de-diretórios)
+  - [Passo a passo](#passo-a-passo)
+  - [Telas interativas da execução](#telas-interativas-da-execução)
+  - [Próximos passos após reempacotar](#próximos-passos-após-reempacotar)
+- [📋 Entradas Aceitas e Recusadas (Escopo)](#-entradas-aceitas-e-recusadas-escopo)
+  - [Layouts e sistemas de arquivos aceitos](#layouts-e-sistemas-de-arquivos-aceitos)
+  - [Formatos e cenários recusados](#formatos-e-cenários-recusados)
+- [🔄 O que o Script Altera (e o que Preserva) na Imagem](#-o-que-o-script-altera-e-o-que-preserva-na-imagem)
+  - [O que é alterado na nova imagem](#o-que-é-alterado-na-nova-imagem)
+  - [O que é preservado da imagem original](#o-que-é-preservado-da-imagem-original)
+- [🔧 Detalhes Técnicos e Garantias de Segurança](#-detalhes-técnicos-e-garantias-de-segurança)
+  - [Layout MBR gerado](#layout-mbr-gerado)
+  - [Medição de espaço e redimensionamento automático](#medição-de-espaço-e-redimensionamento-automático)
+  - [Travas de segurança e integridade](#travas-de-segurança-e-integridade)
+- [💻 Compatibilidade, Limitações e Ambientes Testados](#-compatibilidade-limitações-e-ambientes-testados)
+- [🩺 Logs, Solução de Problemas e Como Abrir uma Issue](#-logs-solução-de-problemas-e-como-abrir-uma-issue)
+  - [Logs de sessão](#logs-de-sessão)
+  - [Problemas comuns](#problemas-comuns)
+  - [Como abrir uma Issue](#como-abrir-uma-issue)
+- [👥 Autores e Contribuições](#-autores-e-contribuições)
+- [🙏 Agradecimentos](#-agradecimentos)
+- [📄 Licença e Aviso Legal](#-licença-e-aviso-legal)
 
 ---
 
-## 📦 Sobre o Projeto TVBox
+## 🚀 Como Usar (Guia Rápido)
 
-Este instalador foi desenvolvido como parte do **Projeto TVBox do IFSP Campus Salto**, uma iniciativa que visa dar novo propósito a dispositivos TV Box apreendidos pela Receita Federal.
+### Requisitos
 
-O projeto realiza a descaracterização desses equipamentos, transformando-os em **mini PCs funcionais** com Linux, proporcionando:
+1. **Privilégios de `root`:** obrigatório para anexar *loop devices* (`losetup`) e montar partições. Execute sempre com `sudo` (ou em sessão iniciada com `su -`, garantindo `/sbin` e `/usr/sbin` no `PATH`).
+2. **Pacotes necessários (Debian / Ubuntu):** o script valida todos os binários antes de iniciar qualquer operação.
 
-- Reutilização de hardware que seria descartado
-- Inclusão digital através de doações para comunidades
-- Redução de impacto ambiental (e-waste)
-- Capacitação técnica de estudantes
+   ```bash
+   sudo apt install ncurses-bin dialog dosfstools e2fsprogs util-linux fdisk diffutils rsync udev
+   ```
 
----
+   *(Binários verificados na partida: `awk`, `blkid`, `clear`, `cmp`, `dialog`, `dmesg`, `dumpe2fs`, `e2fsck`, `fdisk`, `findmnt`, `flock`, `fsck.vfat`, `losetup`, `mkfs.ext4`, `mkfs.vfat`, `mount`, `rsync`, `sha256sum`, `tput`, `truncate`, `udevadm` e `umount`.)*
 
-## 🔍 Visão Geral
+3. **Espaço livre em disco no PC:** pelo menos o tamanho final da imagem que será gerada em `repacked-images/` (o script calcula o espaço livre real antes de criar o arquivo e recusa diretórios FAT32 quando a imagem final tiver `4 GiB` ou mais).
+4. **Leitura de `f2fs`, `xfs` ou `nilfs2` (opcional):** não é necessário instalar `f2fs-tools`, `xfsprogs` nem `nilfs-tools` para reempacotar — basta que o **kernel Linux do PC** suporte montar o sistema de arquivos da imagem original em modo somente leitura (`mount -o ro`).
 
-### 🎯 O Problema e a Solução
+### Estrutura de diretórios
 
-As imagens oficiais do **Armbian** utilizam por padrão uma **partição única em ext4**. No entanto, a grande maioria das TV Boxes AMLogic (SoCs S905X/X2/X3/X4) exige um **particionamento dual** para realizar o boot corretamente:
+Todos os caminhos são resolvidos a partir da pasta do próprio script, independentemente do diretório atual de onde o comando for chamado:
 
-```
-Partição 1: BOOT (FAT32) → Kernel, DTB, scripts de boot
-Partição 2: ROOTFS (ext4) → Sistema de arquivos raiz
-```
-
-Realizar essa conversão manualmente é um processo trabalhoso e sujeito a erros. Este script **automatiza completamente** o processo, oferecendo uma interface interativa (TUI) que guia o usuário por cada etapa.
-
-### ✨ Características
-
-- ✅ **Interface interativa** com menus `dialog` (TUI)
-- ✅ **Seleção de imagem** via menu, com suporte a múltiplos arquivos `.img`
-- ✅ **Escolha do tamanho** da partição de boot (256 MiB ou 512 MiB)
-- ✅ **Formatação automática** das partições (FAT32 e EXT4)
-- ✅ **Cópia e reorganização** dos arquivos de boot e rootfs
-- ✅ **Atualização automática** de `armbianEnv.txt` e `fstab` com os novos UUIDs
-- ✅ **Logging detalhado** de toda a execução em `./logs/`
-- ✅ **Cleanup automático** em caso de erro ou interrupção (desmonta partições, desanexa loop devices)
-- ✅ **Verificação de dependências** antes de iniciar
-
----
-
-## ⚙️ Requisitos
-
-### Hardware
-
-| Componente | Requisito |
-|------------|-----------|
-| RAM | ≥ 8 GB |
-| Arquitetura | x86_64, aarch64 ou riscv64 |
-| Espaço em disco | ≥ 2,5× o tamanho da imagem original |
-
-### Sistema Operacional
-
-O script foi desenvolvido e testado em ambientes **Debian/Ubuntu** e é recomendado para uso nessas distribuições. Pode funcionar em outras distros Linux, mas sem garantias.
-
-Os requisitos de sistema operacional seguem os mesmos do Armbian. Como esses requisitos podem ser atualizados pela equipe do Armbian, consulte sempre a documentação oficial mais recente:
-
-> 📖 **[Requisitos oficiais do Armbian Build Framework](https://docs.armbian.com/Developer-Guide_Build-Preparation/)**
-
-Como referência, os requisitos atuais conhecidos são:
-
-| Ambiente | Sistema |
-|----------|---------|
-| Build nativo | Armbian ou Ubuntu 24.04 (Noble) |
-| Containerizado | Qualquer Linux com suporte a Docker |
-| Windows | WSL2 com Armbian/Ubuntu 24.04 |
-
-> ⚠️ **Nota:** Esses requisitos podem mudar conforme o Armbian evolui. Sempre verifique a documentação oficial em caso de dúvida.
-
-### Dependências
-
-O script verifica automaticamente a presença das seguintes ferramentas antes de executar. Instale-as caso estejam ausentes:
-
-| Binário | Descrição |
-|---------|-----------|
-| `parted` | Particionamento de disco |
-| `dialog` | Interface TUI |
-| `mkfs.vfat` | Formatação FAT32 (pacote `dosfstools`) |
-| `mkfs.ext4` | Formatação EXT4 (pacote `e2fsprogs`) |
-| `rsync` | Cópia de arquivos com preservação de atributos |
-| `blkid` | Leitura de UUIDs de partições |
-| `losetup` | Gerenciamento de loop devices |
-| `pv` | Monitoramento de progresso |
-
-**Instalação no Debian/Ubuntu:**
-
-```bash
-sudo apt install parted dialog dosfstools e2fsprogs rsync util-linux pv
-```
-
-**Instalação no Arch Linux:**
-
-```bash
-sudo pacman -S parted dialog dosfstools e2fsprogs rsync util-linux pv
-```
-
-**Instalação no Fedora/RHEL:**
-
-```bash
-sudo dnf install parted dialog dosfstools e2fsprogs rsync util-linux pv
-```
-
-### Espaço em Disco
-
-O script cria uma cópia completa da imagem original. Recomenda-se ter disponível pelo menos **2,5× o tamanho da imagem original** no disco onde o script é executado, para acomodar a imagem original, a imagem reempacotada e os arquivos temporários de trabalho.
-
-Exemplo: para uma imagem de 4 GB, tenha ao menos 10 GB livres.
-
----
-
-## 🚀 Como Usar
-
-### Estrutura de Diretórios
-
-Antes de executar, o repositório deve ter a seguinte estrutura:
-
-```
+```text
 armbian-amlogic-image-repacker/
 ├── armbian-amlogic-image-repacker.sh
-├── original-images/          ← Coloque seus arquivos .img aqui
-│   └── sua-imagem-armbian.img
-├── repacked-images/          ← As imagens reempacotadas serão salvas aqui
-└── logs/                     ← Logs de execução
+├── original-images/          ← Coloque aqui suas imagens Armbian (.img) descomprimidas
+├── repacked-images/          ← As imagens reempacotadas são geradas aqui
+└── logs/                     ← Logs detalhados de cada sessão (mantém os 10 mais recentes)
 ```
 
-> 💡 Os diretórios `original-images/` e `repacked-images/` são criados automaticamente pelo script caso não existam.
+*(Se `original-images/`, `repacked-images/` ou `logs/` não existirem, o script os cria automaticamente.)*
 
-### Executando o Script
+### Passo a passo
 
 ```bash
-# Clone o repositório
-git clone https://github.com/projetotvbox/armbian-amlogic-image-repacker.git
+# 1. Clone o repositório
+git clone https://github.com/pedrohrigolin/armbian-amlogic-image-repacker.git
 cd armbian-amlogic-image-repacker
 
-# Coloque sua imagem Armbian (.img) em original-images/
-cp /caminho/para/sua-imagem.img original-images/
+# 2. Descompacte sua imagem Armbian (caso esteja em .img.xz ou .img.gz) e copie o .img para original-images/
+xz -dk /caminho/para/Armbian_*.img.xz
+cp /caminho/para/Armbian_*.img original-images/
 
-# Execute como root
-sudo bash armbian-amlogic-image-repacker.sh
+# 3. Execute o repacker como root
+sudo ./armbian-amlogic-image-repacker.sh
 ```
 
-### Fluxo de Operação
+### Telas interativas da execução
 
-1. **Verificação de dependências** — o script confirma que todas as ferramentas necessárias estão disponíveis
-2. **Seleção da imagem** — menu interativo lista todos os `.img` encontrados em `original-images/`
-3. **Validação da imagem** — confirma que a imagem selecionada possui filesystem ext4 (imagem Armbian padrão)
-4. **Seleção do tamanho do boot** — escolha entre 256 MiB e 512 MiB para a partição FAT32
-5. **Criação da nova imagem** — cria um arquivo de imagem com o mesmo tamanho da original
-6. **Particionamento** — cria a tabela MBR com as duas partições (FAT32 + ext4)
-7. **Formatação** — formata as partições com os labels `BOOT` e `ROOTFS`
-8. **Cópia dos arquivos** — distribui os arquivos da imagem original nas partições corretas
-9. **Atualização de configuração** — atualiza `armbianEnv.txt` e `fstab` com os novos UUIDs
-10. **Finalização** — desmonta tudo, remove arquivos temporários e exibe o resultado
+1. **Seleção da imagem (`Image Selection`):** lista todos os arquivos `.img` em `original-images/` em ordem alfabética com seus respectivos tamanhos em unidades binárias (`GiB`/`MiB`).
+2. **Análise somente leitura da origem:** valida tabela MBR, partições, sistemas de arquivos, links simbólicos de `/boot`, presença de `armbianEnv.txt` e `/etc/fstab` e mede os dados reais com `rsync --dry-run`. *(Se a imagem estiver montada ou anexada a algum loop device no PC, o script oferece desmontá-la e liberá-la com segurança antes de prosseguir.)*
+3. **Tamanho da partição `BOOT` (`Boot Partition Size`):** exibe o volume exato ocupado pelos arquivos de `/boot` da imagem e permite escolher entre **`512 MiB`** (recomendado, maior folga para múltiplos kernels/initrds) ou **`256 MiB`**. Se `256 MiB` não comportar o `/boot` atual, o script oferece mudar automaticamente para `512 MiB`.
+4. **Rótulos das partições (`Partition Labels`):** pré-preenchidos com `BOOT` (até `11` caracteres) e `ROOTFS` (até `16` caracteres), aceitando letras ASCII, dígitos, `_` e `-` (com botão `Reset` para restaurar os padrões).
+5. **Ajuste de tamanho e conflito de nome (apenas se necessário):**
+   - Se o `ROOTFS` (dados + folga de blocos + `256 MiB` livres) não couber no tamanho original após reservar a partição `BOOT`, o script mostra o tamanho original e o novo tamanho calculado e pergunta se deseja expandir a imagem (`Increase` / `Exit`);
+   - Se `repacked_<nome>.img` já existir em `repacked-images/`, permite substituir (`Replace`), escolher outro nome com sugestão automática incremental `_2`, `_3`... (`Rename`) ou sair (`Exit`).
+6. **Revisão final (`Confirm`):** resume imagem de origem, layout detectado (incluindo indicação de conversão como `f2fs -> ext4`), nome e tamanho da nova imagem, tamanhos/rótulos das duas partições e eventuais *features* `ext4` omitidas por limitação do PC host. **Nenhum arquivo é criado ou sobrescrito antes de confirmar `Start` nesta tela.**
+7. **Conclusão e `SHA-256`:** após particionar, copiar, atualizar UUIDs, desmontar com `sync` e validar os dois sistemas de arquivos (`fsck.vfat -n` e `e2fsck -fn`), o script exibe a confirmação final e imprime no terminal limpo o caminho da imagem gerada e seu hash **`SHA-256`** pronto para cópia.
 
-A imagem reempacotada é salva em `repacked-images/repacked_<nome-original>.img`.
+### Próximos passos após reempacotar
 
-### ⚠️ Compatibilidade com o Instalador do Armbian
-
-O reempacotamento altera o layout de partições da imagem, o que **torna o instalador padrão do Armbian incompatível** com a imagem resultante. O instalador oficial assume o formato de partição única (ext4), e ao encontrar o novo layout dual partition (FAT32 + ext4), falhará ou produzirá uma instalação incorreta.
-
-Para instalar o Armbian em dispositivos AMLogic a partir de uma imagem reempacotada, o Projeto TVBox desenvolveu um instalador próprio, adaptado para esse layout:
-
-> 📦 **[projetotvbox/armbian-install-amlogic](https://github.com/projetotvbox/armbian-install-amlogic)**
+- **Scripts de boot para SoCs Amlogic (`autoscripts` e ajuste de DTB):** o repacker reorganiza as partições e prepara `armbianEnv.txt` e `/etc/fstab`, mas **não injeta** scripts específicos de *multiboot* para TV Boxes. Se a imagem original ainda não trouxer `aml_autoscript`, `s905_autoscript` e `boot.scr` compatíveis na partição `BOOT` (ou se você precisar configurar o `fdtfile=` do DTB da sua placa), consulte **[pedrohrigolin/amlogic-bootscripts-Armbian](https://github.com/pedrohrigolin/amlogic-bootscripts-Armbian)**.
+- **Instalação na memória interna (`eMMC`) ou em outro disco:** para transferir o sistema iniciado pelo pendrive/cartão SD para a eMMC do aparelho, utilize o **[pedrohrigolin/armbian-install-amlogic](https://github.com/pedrohrigolin/armbian-install-amlogic)** (que inclui injetores para preparar diretamente o arquivo `.img` reempacotado ou o pendrive já gravado).
 
 ---
 
-## 🔧 Detalhes Técnicos
+## 📋 Entradas Aceitas e Recusadas (Escopo)
 
-### Layout de Partições
+O produto final é **sempre o mesmo**: tabela **MBR (`dos`)**, setores de `512` bytes, **`p1` em FAT32** e **`p2` em `ext4`**. As tabelas abaixo resumem tudo o que o repacker aceita ou barra na entrada.
 
-| Partição | Tipo | Label | Início | Fim | Conteúdo |
-|----------|------|-------|--------|-----|----------|
-| p1 | FAT32 | `BOOT` | 1 MiB | 256 MiB ou 512 MiB | Kernel, DTBs, `armbianEnv.txt`, scripts de boot |
-| p2 | EXT4 | `ROOTFS` | Fim de p1 | 100% | Sistema de arquivos raiz completo |
+### Layouts e sistemas de arquivos aceitos
 
-A tabela de partições utilizada é **MBR (msdos)**, com a flag `boot` e `lba` ativas na partição 1, conforme exigido pela maioria dos bootloaders AMLogic.
+| Layout da imagem original | Partição 1 (`p1`) | Partição 2 (`p2`) | Casos de uso típicos no Armbian |
+| :--- | :--- | :--- | :--- |
+| **1 partição MBR** (`512` B/setor) | **`ROOTFS`** em `ext4`, `f2fs`, `xfs` ou `nilfs2` *(com `/boot` dentro de `p1`)* | — | Imagens oficiais padrão do Armbian (`BOOTFS_TYPE=none`, `ROOTFS_TYPE=ext4`) ou builds customizados de partição única. |
+| **2 partições MBR** (`512` B/setor) | **`BOOT`** em `ext2`, `ext4` ou `vfat` *(contendo `armbianEnv.txt`, sem pasta `/EFI`)* | **`ROOTFS`** em `ext4`, `f2fs`, `xfs` ou `nilfs2` *(contendo `/etc/fstab`)* | Builds do Armbian com `/boot` dedicado (`ext2`/`ext4`/`fat`), imagens com `ROOTFS` alternativo (`f2fs`/`xfs`/`nilfs2`) ou **reempacotamento de uma imagem já convertida** (ex.: alterar `BOOT` de `256 MiB` para `512 MiB` ou trocar rótulos). |
 
-### Sobre o Espaço Anterior à Primeira Partição (MBR Gap)
+### Formatos e cenários recusados
 
-Ao inspecionar a imagem reempacotada, você notará que a primeira partição começa no setor 2048 (offset de 1 MiB), enquanto a imagem Armbian original pode iniciar no setor 8192 ou em outro offset maior. Essa diferença é **intencional e não representa um problema**.
-
-Em arquiteturas convencionais, o espaço entre o MBR e o início da primeira partição (chamado de "MBR gap" ou "embedding area") é utilizado para armazenar o U-Boot de primeiro estágio (SPL — Secondary Program Loader). Nesse caso, o bootloader é carregado diretamente do dispositivo de boot (cartão SD ou pendrive).
-
-**Nas TV Boxes AMLogic, esse mecanismo não é utilizado.** O U-Boot já vem gravado permanentemente na memória eMMC interna do dispositivo, de fábrica. Quando o dispositivo é ligado, o U-Boot da eMMC é quem assume o controle — ele não lê nem depende do espaço anterior à primeira partição do pendrive ou cartão SD. Esse espaço é simplesmente ignorado.
-
-O que o U-Boot das TV Boxes AMLogic de fato procura é o conteúdo da **partição FAT32**: scripts de boot como `s905_autoscript`, `aml_autoscript` ou `boot.ini`, que instruem o bootloader sobre como carregar o kernel. São exatamente esses arquivos que o script copia para a partição `BOOT` durante o reempacotamento.
-
-> 💡 **Escopo do script:** Este script não tem a intenção de preservar ou manipular o MBR gap da imagem original. Técnicas de chainload, autoscripts e qualquer configuração de boot específica para o dispositivo devem ser aplicadas **após** o reempacotamento, diretamente na partição FAT32 da imagem resultante.
->
-> 📂 **Autoscripts:** O Projeto TVBox mantém um fork dos autoscripts desenvolvidos por [devmfc](https://github.com/devmfc), adaptados para uso com Armbian em dispositivos AMLogic. Caso precise de autoscripts prontos para configurar o boot, acesse: [projetotvbox/amlogic-bootscripts-Armbian](https://github.com/projetotvbox/amlogic-bootscripts-Armbian)
-
-### Arquivos Configurados Automaticamente
-
-**`armbianEnv.txt`** (partição BOOT):
-
-O script remove qualquer entrada `rootdev` existente e insere a entrada correta com o UUID da nova partição rootfs:
-
-```
-rootdev=UUID=<novo-uuid-da-rootfs>
-```
-
-**`/etc/fstab`** (partição ROOTFS):
-
-O fstab é reescrito com as entradas corretas para o novo layout:
-
-```
-# <file system>  <mount point>  <type>  <options>                                  <dump>  <pass>
-tmpfs            /tmp           tmpfs   defaults,nosuid                            0       0
-UUID=<rootfs>    /              ext4    defaults,noatime,commit=600,errors=remount-ro  0   1
-UUID=<boot>      /boot          vfat    defaults,noatime,umask=0077                0       2
-```
+| Entrada / Condição | Comportamento | Motivo técnico |
+| :--- | :--- | :--- |
+| **Tabela GPT** ou imagem sem tabela de partições | **Recusada** | O escopo é estritamente MBR (`dos`). Em imagens GPT, os setores `1..33` guardam o cabeçalho GPT, incompatível com a cópia da área de boot MBR. |
+| **Imagens UEFI / EFI System Partition** (`p1` FAT com diretório `/EFI`) | **Recusada** | Imagens UEFI mantêm o `/boot` real dentro do `ROOTFS` e usam GRUB/EFI em vez do fluxo U-Boot + `armbianEnv.txt`. |
+| **`0` ou `3+` partições**, setores `!= 512` B ou tamanho `> 2 TiB` | **Recusada** | Fora do contrato estrutural de imagens Armbian MBR (`32-bit` LBA com setores de `512` bytes). |
+| **`btrfs`** (`ROOTFS`) | **Recusada** | O uso de subvolumes (`@`, `@home`, `@var`, snapshots), opções `subvol=` e replay de *log tree* impede uma conversão genérica segura sem risco de diretórios vazios. |
+| **LUKS (`crypto_LUKS`)**, **LVM (`LVM2_member`)** ou **NFS** | **Recusada** | Exigem desbloqueio criptográfico, reconstrução de `initramfs`/`crypttab`, ativação de Volume Groups no host ou não possuem `ROOTFS` local. |
+| **Arquivos comprimidos** (`.img.xz`, `.img.gz`, `.zip`) | **Não listados** | O menu lista apenas arquivos `.img` descomprimidos em `original-images/`. Descompacte antes com `xz -d` ou `gunzip`. |
+| **Ausência de `armbianEnv.txt` ou `/etc/fstab`** *(ou partições invertidas)* | **Recusada** | O repacker valida os dois arquivos antes de perguntar qualquer opção (e avisa especificamente caso `armbianEnv.txt` esteja na `p2` de uma imagem de 2 partições). |
+| **Journal ou log sujo** (`needs_recovery` em `ext2`/`ext4`, ou log pendente em `xfs`) | **Recusada** | Como a imagem original jamais é aberta para escrita (`losetup -r`), o kernel não pode reproduzir journals pendentes. Repare uma **cópia** da imagem antes. |
+| **Links simbólicos absolutos ou quebrados em `/boot`** | **Recusada** | FAT32 não suporta symlinks (`rsync -L` copia o alvo). Um link absoluto apontaria para arquivos do PC host e um link quebrado não tem alvo válido. |
+| **Conteúdo de `/boot` acima de `95%` de `512 MiB`** (~`486,4 MiB`) | **Recusada** | `512 MiB` é o teto da partição `BOOT`; remova kernels/initrds antigos da imagem original caso ultrapasse esse limite. |
 
 ---
 
-## ⚠️ Considerações sobre Tamanho da Imagem
+## 🔄 O que o Script Altera (e o que Preserva) na Imagem
 
-### Por Que o Tamanho é Mantido
+Para que não haja nenhuma surpresa ao inicializar ou inspecionar a imagem resultante, abaixo está a lista completa do que muda e do que permanece idêntico.
 
-O script cria a imagem reempacotada com **exatamente o mesmo tamanho** da imagem original. Isso é intencional: as imagens Armbian oficiais já incluem espaço não alocado suficiente para acomodar a partição FAT32 de boot (até 512 MiB) sem precisar aumentar o tamanho total da imagem.
+### O que é alterado na nova imagem
 
-Isso significa que, na prática, **você não precisa se preocupar com espaço** ao usar imagens Armbian oficiais. O reempacotamento não vai estourar o tamanho.
+1. **Tabela de partições e novos UUIDs:**
+   - Uma nova tabela MBR (`dos`) de 2 partições é criada com `fdisk` e formatada do zero (`mkfs.vfat -F 32` e `mkfs.ext4`), gerando **novos UUIDs** para `BOOT` e `ROOTFS`.
+2. **`/armbianEnv.txt` (na partição `BOOT`):**
+   - Todas as linhas `rootdev` e `rootfstype` existentes (inclusive comentadas com `#`) são removidas, e ao final do arquivo são gravadas:
+     ```ini
+     rootdev=UUID=<novo-uuid-rootfs>
+     rootfstype=ext4
+     ```
+   - **Quando o `ROOTFS` original NÃO é `ext4` (`f2fs`, `xfs` ou `nilfs2`):** se o `armbianEnv.txt` contiver opções `rootflags=...` ou `rootfstype=...` dentro de `extraargs=` ou `extraboardargs=`, ou uma linha `rootflags=...` isolada, o script **exibe um aviso durante a análise** e **remove apenas essas opções da nova imagem** (mantendo todos os demais parâmetros do kernel na mesma linha), evitando que o kernel recuse montar o novo `ext4` com flags do sistema de arquivos antigo. Quando a origem já é `ext4`, `extraargs` e `extraboardargs` nunca são tocados.
+   - Nenhum arquivo `.bak` é deixado dentro da imagem; o conteúdo integral de antes e depois vai para o arquivo de log da sessão.
+3. **`/etc/fstab` (na partição `ROOTFS`):**
+   - Substituído pelo template padronizado para o layout duplo (o `fstab` original é registrado no log antes da alteração, junto com diagnóstico de correspondência de `UUID`/`LABEL`):
+     ```fstab
+     # <file system> <mount point> <type> <options> <dump> <pass>
+     tmpfs /tmp tmpfs defaults,nosuid 0 0
+     UUID=<novo-uuid-rootfs> / ext4 defaults,noatime,commit=120,errors=remount-ro 0 1
+     UUID=<novo-uuid-boot> /boot vfat defaults,noatime,umask=0077 0 2
+     ```
+   - `commit=120` acompanha o intervalo padrão do Armbian para reduzir desgaste em memórias flash (SD/eMMC), e `umask=0077` restringe permissões de `/boot` em FAT32 apenas ao `root`.
+4. **Materialização de symlinks e limpeza de metadados em `/boot`:**
+   - Como FAT32 não suporta links simbólicos, symlinks relativos típicos do Armbian em `/boot` (`Image`, `uInitrd`, `dtb`, etc.) são copiados como seus arquivos/diretórios de destino (`rsync -rtL --no-owner --no-group --no-perms`).
+   - Se o `/boot` original vinha de uma partição `ext2`/`ext4`, `lost+found` é excluído; se vinha de uma partição `vfat`, pastas criadas pelo Windows (`System Volume Information`, `$RECYCLE.BIN`, `RECYCLER`, `RECYCLED`, `FOUND.000`...) são ignoradas.
 
-### Como Verificar o Espaço Disponível
+### O que é preservado da imagem original
 
-Caso você queira confirmar que há espaço suficiente antes de reempacotar, ou se estiver usando uma imagem customizada de tamanho reduzido, siga os passos abaixo.
-
-**1. Verifique o tamanho total e o layout de partições da imagem original:**
-
-```bash
-parted sua-imagem.img unit MiB print
-```
-
-Exemplo de saída para uma imagem Armbian padrão:
-
-```
-Model:  (file)
-Disk /path/to/sua-imagem.img: 3932 MiB
-Sector size (logical/physical): 512B/512B
-Partition Table: msdos
-Disk Flags:
-
-Number  Start    End      Size     Type     File system  Flags
- 1      1.00MiB  3931MiB  3930MiB  primary  ext4
-```
-
-**2. Calcule o espaço disponível para a nova partição de boot:**
-
-Subtraia o tamanho do conteúdo real da partição do tamanho total da imagem. Para ver quanto espaço está efetivamente usado na partição:
-
-```bash
-# Anexa a imagem como loop device
-sudo losetup -fP --show sua-imagem.img
-# Exemplo: retorna /dev/loop0
-
-# Verifica o uso real do filesystem
-sudo df -h /dev/loop0p1
-# ou
-sudo dumpe2fs -h /dev/loop0p1 | grep -E "Block count|Free blocks|Block size"
-
-# Desanexa ao terminar
-sudo losetup -d /dev/loop0
-```
-
-Se a diferença entre o tamanho total da imagem e o conteúdo usado for maior que o tamanho do boot que você quer criar (256 MiB ou 512 MiB), o reempacotamento funcionará sem problemas.
-
-### Como Redimensionar se Necessário
-
-Se a imagem for muito enxuta e não houver espaço suficiente para a partição de boot, você precisa aumentar o tamanho da imagem antes de reempacotar. Existem duas abordagens:
-
-**Opção A — `qemu-img` (recomendado, mais seguro):**
-
-```bash
-# Aumenta a imagem em 512 MiB (ajuste conforme necessário)
-qemu-img resize sua-imagem.img +512M
-```
-
-> ⚠️ O `qemu-img resize` apenas aumenta o arquivo de imagem. O espaço adicional fica não alocado e estará disponível para o particionamento pelo script.
-
-**Opção B — `truncate` (alternativa mais simples):**
-
-```bash
-# Verifica o tamanho atual em bytes
-stat -c%s sua-imagem.img
-
-# Aumenta para um tamanho específico (exemplo: 5 GiB)
-truncate -s 5G sua-imagem.img
-```
-
-> ⚠️ O `truncate` com um tamanho maior apenas estende o arquivo; não corrompe os dados existentes. Nunca use `truncate` para *reduzir* uma imagem.
-
-**Verificando após o redimensionamento:**
-
-```bash
-parted sua-imagem.img unit MiB print
-```
-
-Confirme que o tamanho total da imagem agora é suficiente para os dados existentes mais a partição de boot desejada.
+- **A imagem original em `original-images/`:** anexada exclusivamente com `losetup -r` e montada com `mount -o ro` — nenhum byte do arquivo de entrada é alterado.
+- **Área de boot antes da primeira partição (MBR boot code + MBR gap):**
+  - Quando a primeira partição original começa após o setor `1` (por exemplo, no setor `8192` / `4 MiB` ou `32768` / `16 MiB`, onde imagens Armbian armazenam SPL/U-Boot), o script copia o código de boot do MBR (`bytes 0–439`, preservando intactos os `bytes 440–511` com a assinatura do novo disco e a nova tabela de partições) e todos os setores `1` até `SRC_P1_START - 1`, verificando ambas as regiões byte a byte com `cmp`.
+  - A `p1` da nova imagem começa exatamente no mesmo setor inicial da imagem original (respeitando o alinhamento mínimo no setor `2048` / `1 MiB`).
+- **Características do `ext4` (`features`, tamanho de bloco e tamanho de inode):**
+  - Quando o `ROOTFS` original é `ext4`, o script lê `dumpe2fs -h` e formata a nova `ROOTFS` com `mkfs.ext4 -O none,<features>` usando exatamente as mesmas *features*, tamanho de bloco e tamanho de inode da imagem original — impedindo que um `e2fsprogs` mais novo no PC ative recursos desconhecidos pelo kernel da placa ARM.
+  - Quando o `ROOTFS` original é `f2fs`, `xfs` ou `nilfs2`, aplica um perfil conservador de `ext4` compatível com kernels Linux desde `3.18` (omitindo *features* recentes como `orphan_file` e `metadata_csum_seed`).
+  - Nos dois cenários, `probe_ext4_features` testa cada *feature* com `mkfs.ext4 -n` no PC host e remove automaticamente apenas o que um `e2fsprogs` mais antigo do PC não souber criar, informando na tela de revisão e no log.
+- **Permissões, donos numéricos, ACLs, xattrs e hard links do `ROOTFS`:** copiados integralmente via `rsync -aAXH --numeric-ids --exclude='/boot/*' --exclude='/lost+found'` (mantendo o diretório `/boot` vazio na raiz como ponto de montagem).
 
 ---
 
-## 📋 Logs
+## 🔧 Detalhes Técnicos e Garantias de Segurança
 
-Cada execução gera um log detalhado em `./logs/`, com o formato:
+### Layout MBR gerado
 
-```
-logs/armbian-repacker_YYYYMMDD_HHMMSS.log
-```
+| Região / Partição | Tipo MBR / FS | Rótulo padrão | Início (setores de `512` B) | Tamanho / Fim | Flags / Observações |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **MBR + Área de Boot** | Código MBR + raw | — | Setor `0` (`bytes 0–439`) e `1 .. P1_START - 1` | Até `P1_START - 1` | Copiado da origem e validado com `cmp` (`bytes 440–511` pertencem à nova tabela MBR). |
+| **Partição 1 (`p1`)** | `0x0c` (W95 FAT32 LBA) / `FAT32` | `BOOT` *(editável, 1–11 chars)* | `max(SRC_P1_START, 2048)` | `256 MiB` ou `512 MiB` | Flag `boot` (`*`) ativa; formatada explicitamente com `mkfs.vfat -F 32`. |
+| **Partição 2 (`p2`)** | `0x83` (Linux) / `ext4` | `ROOTFS` *(editável, 1–16 chars)* | `P1_START + BOOT_SECTORS` | Até o final da imagem | Formatada com `mkfs.ext4 -O none,...` usando os traits da origem ou perfil conservador. |
 
-O log registra todas as operações realizadas, incluindo comandos executados, valores de variáveis, estados de transição e erros. São mantidos os **10 logs mais recentes**; os anteriores são removidos automaticamente.
+Como o `fdisk` interativo pode retornar código `0` mesmo ao rejeitar um setor fora de faixa, o script relê a tabela gravada (`fdisk -l -o Boot,Start,Sectors,Id`) e confirma que a contagem de partições, flag de boot, setores iniciais, tamanho e tipo `0x0c` coincidem exatamente com o solicitado antes de continuar.
 
----
+### Medição de espaço e redimensionamento automático
 
-## 🔧 Troubleshooting
+Antes de criar qualquer arquivo, o repacker executa `rsync --dry-run --stats` com os mesmos arrays de opções da cópia real (`Total transferred file size`, que contabiliza arquivos com *hard links* uma única vez):
 
-### "Missing required binaries"
+- **`BOOT`:** considera utilizáveis **`95%`** da partição escolhida (reserva para tabelas FAT e arredondamento de clusters).
+- **`ROOTFS`:** calcula `dados + (2048 bytes × arquivos regulares) + (4096 bytes × diretórios) + 256 MiB de folga livre` e compara contra **`95%`** da capacidade bruta da `p2` (reserva para tabela de inodes e journal do `ext4`).
+- Se o `ROOTFS` couber no tamanho original do arquivo `.img`, o tamanho total da imagem é mantido; se não couber, o novo tamanho mínimo é calculado com divisão inteira arredondada para o próximo `MiB` exato (respeitando o teto de `2 TiB` do MBR) e oferecido ao usuário antes da criação.
 
-O script detectou que uma ou mais dependências não estão instaladas. Instale os pacotes correspondentes conforme a seção [Dependências](#dependências) e execute novamente.
+### Travas de segurança e integridade
 
-### "No .img files found"
-
-Nenhum arquivo `.img` foi encontrado em `original-images/`. Certifique-se de que:
-- O arquivo foi copiado para o diretório correto
-- O arquivo tem extensão `.img` (não `.img.gz` ou outro formato comprimido)
-
-Se a imagem estiver comprimida (`.img.xz`, `.img.gz`), descompacte-a primeiro:
-
-```bash
-# Para .img.xz (formato comum do Armbian)
-xz -d sua-imagem.img.xz
-
-# Para .img.gz
-gunzip sua-imagem.img.gz
-```
-
-### "Error: expected filesystem 'ext4'"
-
-A imagem selecionada não possui ext4 na primeira partição. Este script foi projetado para imagens Armbian padrão (single partition ext4). Verifique se está usando a imagem correta.
-
-### A imagem reempacotada não boota
-
-Verifique:
-1. Se o `armbianEnv.txt` foi atualizado corretamente — o UUID de `rootdev` deve corresponder ao UUID da partição rootfs da imagem reempacotada
-2. Se o `/etc/fstab` foi atualizado — os UUIDs devem corresponder às novas partições
-3. O log da execução em `./logs/` para identificar qualquer erro durante o processo
-
-Para verificar os UUIDs da imagem reempacotada:
-
-```bash
-sudo losetup -fP --show repacked-images/repacked_sua-imagem.img
-# Exemplo: retorna /dev/loop0
-
-sudo blkid /dev/loop0p1 /dev/loop0p2
-
-sudo losetup -d /dev/loop0
-```
-
-### Loop device não foi liberado após erro
-
-Em caso de interrupção abrupta, pode haver loop devices órfãos. Liste e remova manualmente:
-
-```bash
-# Lista todos os loop devices em uso
-sudo losetup -a
-
-# Remove um específico
-sudo losetup -d /dev/loopX
-```
+- **Instância única (`flock`):** trava atômica em `/tmp/armbian-amlogic-image-repacker.lock` via descritor de arquivo `200` (liberada automaticamente pelo kernel mesmo em caso de `SIGKILL`).
+- **Sondagem sem cache (`blkid -p`):** todas as leituras de `PTTYPE`, `TYPE`, `UUID` e `LABEL` ignoram o cache do `blkid`, evitando leituras residuais de *loop devices* recém-reutilizados.
+- **Liberação assistida de imagens em uso (`ensure_image_free`):** verifica via `losetup -j` se a imagem de entrada (ou uma imagem de saída existente que será substituída) já está anexada ou montada — inclusive subvolumes e *bind mounts* — e oferece desmontar sem `umount -l`, listando os processos (`PID` e nome via `/proc`) caso algum ponto de montagem esteja ocupado.
+- **Proteção contra sobrescrita da origem (`-ef`) e remoção de imagens incompletas (`IMAGE_IN_PROGRESS`):** bloqueia qualquer caminho de saída que aponte para o mesmo inode da imagem original; se ocorrer erro, `SIGINT` (`Ctrl+C`), `SIGTERM` ou queda de sessão SSH (`SIGHUP`) durante a construção, o handler `on_exit` ignora novos sinais durante o flush, desmonta tudo e **apaga o arquivo `.img` incompleto** para que ninguém grave uma imagem quebrada por engano.
+- **Desmontagem verificada e `fsck` obrigatório no caminho de sucesso:** executa `sync` e desmonta todos os pontos de montagem **sem fallback *lazy*** (`unmount_checked`), roda `fsck.vfat -n` na `p1` e `e2fsck -fn` na `p2`, desanexa os *loop devices*, calcula o `SHA-256` sobre os bytes finais e devolve a posse do `.img` e do `.log` ao usuário que chamou o `sudo` (`SUDO_UID:SUDO_GID`).
 
 ---
 
-## 👥 Contribuidores
+## 💻 Compatibilidade, Limitações e Ambientes Testados
 
-### Autores
-
-- **[Pedro Rigolin](https://github.com/pedrohrigolin)** — Desenvolvimento principal
-- **[Fábio Haruo](https://github.com/Haruo09)** — Desenvolvimento principal
-
-### Como Contribuir
-
-Contribuições são bem-vindas! Você pode:
-
-- 🐛 **Reportar bugs** abrindo uma issue
-- 📝 **Melhorar a documentação**
-- 💻 **Contribuir com código** via pull request
+- **Sistema operacional do PC host:** desenvolvido e testado para **Debian** e **Ubuntu** (e derivados). Funciona em outras distribuições Linux modernas com `bash >= 4.3`, `util-linux` (`fdisk`, `losetup -P`, `findmnt`, `blkid -p`), `e2fsprogs`, `dosfstools`, `rsync`, `diffutils`, `dialog` e `udev`.
+- **Execução em WSL2 / containers:** requer kernel com suporte a *loop devices* particionados, `udev` funcional (ou criação automática dos nós `/dev/loopXpY`) e módulos de sistema de arquivos habilitados (`vfat`, `ext4` e, caso converta imagens de outros formatos, `f2fs`, `xfs` ou `nilfs2` presentes em `/proc/filesystems`).
+- **Dispositivos e imagens-alvo validados:** validado com imagens Armbian voltadas a dispositivos Amlogic das famílias `GXL` (`S905X`), `G12A` (`S905X2`), `SM1` (`S905X3`) e `SC2` (`S905X4`), em conjunto com [`amlogic-bootscripts-Armbian`](https://github.com/pedrohrigolin/amlogic-bootscripts-Armbian) e [`armbian-install-amlogic`](https://github.com/pedrohrigolin/armbian-install-amlogic).
+- **Limitações conhecidas:**
+  - Ao converter o `ROOTFS` de `f2fs`, `xfs` ou `nilfs2` para `ext4`, o kernel/initramfs da imagem Armbian precisa ter suporte a `ext4` habilitado (padrão nos kernels oficiais do Armbian; kernels customizados sem `CONFIG_EXT4_FS` não iniciarão);
+  - Sistemas `f2fs` e `nilfs2` montados em modo somente leitura (`losetup -r` + `mount -o ro`) são lidos a partir do seu último *checkpoint* gravado, sem replay de dados não comitados;
+  - A família Amlogic `GXBB` (`S905` de 1ª geração) e placas que exijam formatos de partição proprietários fora de MBR `FAT32 + ext4` podem demandar ajustes específicos de bootloader não cobertos por este script.
 
 ---
 
-## 📄 Licença
+## 🩺 Logs, Solução de Problemas e Como Abrir uma Issue
 
-Este projeto é licenciado sob a **MIT License**.
+### Logs de sessão
 
-```
-MIT License
+Toda execução grava um log completo em `logs/armbian-repacker_YYYYMMDD_HHMMSS.log` (nada é despejado sobre a interface `dialog`, e as mensagens do kernel no console de texto são silenciadas temporariamente com `dmesg -n 1` e restauradas ao sair). A rotação automática mantém sempre os **10 logs mais recentes**.
 
-Copyright (c) 2026 Pedro Rigolin, Fábio Haruo
+### Problemas comuns
 
-Developed for Projeto TVBox - Instituto Federal de São Paulo (IFSP), Campus Salto
-```
+- **`CRITICAL ERROR: command(s) not found` mesmo com os pacotes instalados:** você provavelmente entrou como root usando `su` (sem o hífen), herdando um `PATH` sem `/sbin` e `/usr/sbin`. Execute com `sudo ./armbian-amlogic-image-repacker.sh` ou inicie a sessão root com `su -`.
+- **`No .img files found`:** verifique se o arquivo está diretamente dentro de `original-images/` (sem subpastas) e se já foi descompactado (`.img`, e não `.img.xz` ou `.img.gz`).
+- **`the filesystem of the original image was not cleanly unmounted` (ou falha de `mount -o ro` em `xfs`/`f2fs`/`nilfs2`):**
+  1. Confira em `/proc/filesystems` (ou com `sudo modprobe f2fs` / `xfs` / `nilfs2`) se o kernel do seu PC suporta o filesystem da origem;
+  2. Se a imagem foi encerrada de forma suja, faça uma **cópia** do arquivo `.img`, anexe a cópia com `sudo losetup -fP --show copia.img`, repare a partição com a ferramenta apropriada (`e2fsck -fp`, `xfs_repair`, `fsck.f2fs`), desanexe com `sudo losetup -d /dev/loopX` e rode o repacker sobre a cópia reparada.
+- **`the /boot of the original image has symbolic links that cannot be copied`:** o `/boot` da imagem contém um link simbólico quebrado ou com caminho absoluto (`/algo`). Corrija o link na imagem de origem para usar caminho relativo dentro de `/boot`.
 
-Veja o arquivo [LICENSE](LICENSE) para mais detalhes.
+### Como abrir uma Issue
 
----
+Encontrou um bug ou comportamento inesperado? Abra um relato em **[GitHub Issues](https://github.com/pedrohrigolin/armbian-amlogic-image-repacker/issues)** incluindo:
 
-## ⚠️ Aviso Legal
+1. **Modelo do dispositivo / placa e SoC** (ex.: TV Box `HTV H8` — Amlogic `S905X4`, SBC, etc.);
+2. **Imagem de origem utilizada** (nome exato do arquivo Armbian, versão/kernel, se é oficial ou customizada e seu layout de partições/filesystems);
+3. **Ambiente do PC host** (distribuição Linux, versão do kernel e se está rodando nativo, VM ou WSL2);
+4. **Log completo da sessão** gerado em `logs/armbian-repacker_YYYYMMDD_HHMMSS.log` (e o que apareceu na tela ou no console UART, caso o problema seja no boot pós-repack).
 
-⚠️ **USE POR SUA CONTA E RISCO**
-
-Este script manipula imagens de disco e realiza operações de particionamento e formatação. Embora opere sobre arquivos de imagem (não diretamente em discos físicos), sempre:
-
-- Mantenha um backup da imagem original antes de reempacotar
-- Verifique que tem espaço em disco suficiente antes de executar
-- Execute apenas como root, em um ambiente controlado
-
-Os autores não se responsabilizam por perda de dados ou imagens corrompidas resultantes do uso deste script.
+Para dúvidas gerais, ideias ou testes em novos cenários, utilize **[GitHub Discussions](https://github.com/pedrohrigolin/armbian-amlogic-image-repacker/discussions)**.
 
 ---
 
-*Feito com 🐧 no IFSP Salto · Tecnologia a serviço da educação pública*
+## 👥 Autores e Contribuições
+
+- **[Pedro Rigolin](https://github.com/pedrohrigolin)** — Autor principal e mantenedor
+- **[Fábio Haruo](https://github.com/Haruo09)** — Coautor principal
+
+Contribuições com correções de bugs, melhorias de código e aprimoramentos na documentação bilíngue são bem-vindas. Antes de abrir um Pull Request, leia as regras de estilo, validação (`bash -n` e `shellcheck -S warning`) e escopo no **[Guia de Contribuição (CONTRIBUTING.md)](CONTRIBUTING.md)**.
+
+---
+
+## 🙏 Agradecimentos
+
+Agradecimento especial à **Receita Federal**, ao **IFSP — Campus Salto** e ao **[Projeto TVBox](https://github.com/projetotvbox)** por disponibilizarem os equipamentos, cederem empréstimos e proporcionarem a oportunidade de desenvolver este projeto.
+
+Referências técnicas importantes estudadas ou utilizadas ao longo do desenvolvimento:
+- **[Armbian](https://www.armbian.com/)** e **[Armbian Build Framework (`armbian/build`)](https://github.com/armbian/build)** — sistema base, lógica de particionamento (`partitioning.sh`), opções de sistemas de arquivos e convenções de `armbianEnv.txt`;
+- **[Das U-Boot — Amlogic Boot Flow](https://docs.u-boot.org/en/latest/board/amlogic/boot-flow.html)** — documentação do fluxo de inicialização e da área anterior à primeira partição em SoCs Amlogic;
+- **[devmfc](https://github.com/devmfc)** e **[pedrohrigolin/amlogic-bootscripts-Armbian](https://github.com/pedrohrigolin/amlogic-bootscripts-Armbian)** — scripts de inicialização (`autoscripts` e `boot.scr`) para boot em partição FAT32 em dispositivos Amlogic;
+- **[ophub/amlogic-s9xxx-armbian](https://github.com/ophub/amlogic-s9xxx-armbian)** — estudado como referência inicial do ecossistema Amlogic.
+
+---
+
+## 📄 Licença e Aviso Legal
+
+Copyright (C) 2026 Pedro Rigolin e Fábio Haruo.
+
+Este projeto é distribuído sob a licença **GNU General Public License v2.0 or later (`GPL-2.0-or-later`)** — consulte o texto integral em [LICENSE](LICENSE).
+
+**Aviso legal:** Este software manipula imagens de disco, dispositivos de *loop*, tabelas de partições e sistemas de arquivos com privilégios de `root`. Embora opere sobre arquivos `.img` e monte a imagem original exclusivamente em modo somente leitura, mantenha sempre backup dos seus arquivos originais e confira atentamente a tela de revisão antes de iniciar o processo. O software é fornecido "no estado em que se encontra", sem garantias de qualquer natureza, sendo o uso de inteira responsabilidade do usuário.

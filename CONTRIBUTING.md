@@ -1,189 +1,95 @@
-# 📖 Guia de Contribuição
+# Guia de Contribuição
 
 > **Language / Idioma:** [English](CONTRIBUTING.en.md) | **[🟢 Português]**
 
-Obrigado por considerar contribuir com o **Armbian Amlogic Image Repacker**!
-
-Todas as contribuições são bem-vindas! Existem várias formas de colaborar com o projeto:
+Obrigado por contribuir com o **`armbian-amlogic-image-repacker`**. Este guia define o escopo do projeto, os padrões técnicos exigidos para alterações no script e na documentação bilíngue, o fluxo de Pull Request e como relatar bugs em [Issues](https://github.com/pedrohrigolin/armbian-amlogic-image-repacker/issues) ou tirar dúvidas em [Discussions](https://github.com/pedrohrigolin/armbian-amlogic-image-repacker/discussions).
 
 ---
 
-## 🐛 Reportando Bugs
+## 1. Escopo do Projeto
 
-Encontrou um problema? Ajude-nos a corrigir!
+O repacker tem um propósito bem delimitado: converter imagens Armbian MBR (`512` bytes/setor) de **1 ou 2 partições** (`BOOT` em `none`, `ext2`, `ext4` ou `vfat`; `ROOTFS` em `ext4`, `f2fs`, `xfs` ou `nilfs2`) para um layout **MBR de partição dupla** com **`BOOT` em FAT32** + **`ROOTFS` em `ext4`**.
 
-1. Acesse a aba [Issues](https://github.com/projetotvbox/armbian-amlogic-image-repacker/issues)
-2. Verifique se o problema já foi reportado
-3. Abra uma nova issue incluindo:
-   - Sistema operacional e distribuição Linux utilizada
-   - Modelo e versão da imagem Armbian utilizada
-   - Log completo da execução (encontrado em `./logs/`)
-   - Passos detalhados para reproduzir o problema
-   - Mensagens de erro exibidas no terminal ou no dialog
+> [!IMPORTANT]
+> **Antes de propor mudanças estruturais ou novos formatos:**
+> - **Dentro do escopo:** correções de bugs, melhorias de robustez/diagnóstico, compatibilidade entre versões de utilitários Linux (`util-linux`, `e2fsprogs`, `dosfstools`, `rsync`, `dialog`) e melhorias na documentação bilíngue.
+> - **Fora do escopo por decisão de projeto:** tabelas GPT, imagens UEFI/ESP, `btrfs` (subvolumes), containers LUKS, volumes LVM, root via NFS e injeção de bootloaders/autoscripts específicos de placas (que pertencem aos repositórios [`amlogic-bootscripts-Armbian`](https://github.com/pedrohrigolin/amlogic-bootscripts-Armbian) e [`armbian-install-amlogic`](https://github.com/pedrohrigolin/armbian-install-amlogic)).
+> - Caso queira discutir uma ideia antes de escrever código, abra um tópico em **[GitHub Discussions](https://github.com/pedrohrigolin/armbian-amlogic-image-repacker/discussions)**.
 
 ---
 
-## 📝 Melhorando Documentação
+## 2. Padrões e Verificações Obrigatórias de Código
 
-Documentação clara é essencial! Contribuições incluem:
+Todo o código do repacker vive em [`armbian-amlogic-image-repacker.sh`](armbian-amlogic-image-repacker.sh), estruturado em seções numeradas (`1` a `8`) seguidas de um `MAIN FLOW` linear (onde cada função só chama funções declaradas acima dela).
 
-- ✍️ Correções de typos e erros gramaticais
-- 📚 Clarificações e melhorias de texto
-- 🌐 Traduções para outros idiomas
-- 📊 Exemplos adicionais ou diagramas
-- 🎥 Tutoriais em vídeo ou imagens ilustrativas
-
-> ⚠️ Ao atualizar documentação, mantenha sempre a paridade entre as versões **PT-BR** (`README.md`, `CONTRIBUTING.md`) e **Inglês** (`README.en.md`, `CONTRIBUTING.en.md`).
+- **Idioma do código:** escreva nomes de variáveis/funções, comentários, docblocks, textos de `dialog`, mensagens de log e mensagens de commit exclusivamente em **inglês**.
+- **Análise estática obrigatória:** toda alteração no script deve passar sem erros e sem avisos em:
+  ```bash
+  bash -n armbian-amlogic-image-repacker.sh
+  shellcheck -S warning armbian-amlogic-image-repacker.sh
+  ```
+- **Docblocks completos em todas as funções:** mantenha um bloco `#` imediatamente acima de cada função descrevendo o que ela faz e por quê (decisões, restrições e armadilhas), seguido dos campos aplicáveis: `Arguments:`, `Globals read:`, `Globals modified:`, `Outputs:`, `Returns:` e `Aborts:`.
+- **Variáveis locais e captura de status:** declare variáveis internas às funções com `local` e separe a declaração da atribuição ao capturar saída de comandos (`local out` seguido de `out=$(...)`), para nunca mascarar o código de retorno. Funções que abortam via `dialog_throw_error` jamais devem ser chamadas dentro de subshells `$(...)`.
+- **Logging:** nada deve ser impresso diretamente em `stdout`/`stderr` durante a execução da TUI (a tela pertence ao `dialog`; avisos pós-encerramento usam `EXIT_NOTE`). Utilize as funções do script (`log`, `log_debug`, `log_warn`, `log_error`, `log_var` e `log_header`).
+- **Dimensionamento de diálogos (`dialog_size`):** nunca passe dimensões fixas diretamente ao `dialog`. Chame `dialog_size <altura> <largura> [altura_lista]` fora de `$(...)` e expanda `"${DIALOG_SIZE[@]}"` na chamada ao `dialog`, mantendo `--backtitle "$BACKTITLE"` e testando em terminal `80x24`.
+- **Invariantes de segurança inegociáveis:**
+  - Nunca abra, anexe ou monte a imagem original com permissão de escrita (`losetup -r` e `mount -o ro` sempre);
+  - Use `blkid -p` para evitar leituras de cache em *loop devices* reutilizados;
+  - Preserve a validação de *features* com `probe_ext4_features` e a releitura da tabela MBR escrita pelo `fdisk`;
+  - Nunca use `umount -l` no caminho de sucesso (`unmount_checked` exige desmontagem limpa antes de `verify_new_filesystems` com `fsck.vfat -n` e `e2fsck -fn`);
+  - Mantenha `IMAGE_IN_PROGRESS` e o handler `on_exit` garantindo remoção de qualquer imagem incompleta em caso de erro ou sinal (`INT`, `TERM`, `HUP`).
 
 ---
 
-## 💻 Contribuindo com Código
+## 3. Contribuindo com Documentação
 
-### Fluxo Padrão de Contribuição
+- **Paridade bilíngue obrigatória:** toda alteração de documentação deve atualizar os dois idiomas no mesmo Pull Request (`README.md` ↔ `README.en.md` e `CONTRIBUTING.md` ↔ `CONTRIBUTING.en.md`).
+- **Unidades e formatação:** utilize sempre unidades binárias exatas (`KiB`, `MiB`, `GiB`, `TiB`) e setores de `512` bytes. Mantenha alertas GitHub (`> [!NOTE]`, `> [!WARNING]`, `> [!IMPORTANT]`) separados por texto normal (nunca consecutivos nem aninhados).
+- **Links e âncoras:** confira todas as âncoras `#...` do sumário nos dois idiomas, pois os *slugs* gerados em português e em inglês são diferentes.
 
-1. **Fork o repositório**
+---
+
+## 4. Fluxo de Pull Request e Padrão de Commits
+
+### Passo a passo
+
+1. Faça um fork de `https://github.com/pedrohrigolin/armbian-amlogic-image-repacker` e clone localmente:
    ```bash
-   # Clique em "Fork" no GitHub
-   ```
-
-2. **Clone seu fork**
-   ```bash
-   git clone https://github.com/seu-usuario/armbian-amlogic-image-repacker.git
+   git clone https://github.com/<seu-usuario>/armbian-amlogic-image-repacker.git
    cd armbian-amlogic-image-repacker
    ```
+2. Crie uma branch temática a partir de `main` (ex.: `fix/fstab-check`, `feat/improve-mount-diagnostics`, `docs/clarify-requirements`).
+3. Faça suas alterações, valide com `bash -n` e `shellcheck -S warning` e teste com imagens reais e cenários de erro/cancelamento.
+4. Envie a branch para o seu fork (`git push origin <sua-branch>`) e abra um Pull Request apontando para `main` em `pedrohrigolin/armbian-amlogic-image-repacker`.
 
-3. **Crie uma branch para sua feature**
-   ```bash
-   git checkout -b feature/MinhaFeature
-   # Exemplos de nomes:
-   # - feature/suporte-novo-tamanho-boot
-   # - fix/corrige-deteccao-uuid
-   # - docs/atualiza-requisitos
-   ```
+### Padrão de mensagens de commit
 
-4. **Faça suas alterações**
-   - Edite os arquivos necessários
-   - Teste extensivamente
+Os commits seguem **Conventional Commits** em **inglês** (`feat:`, `fix:`, `refactor:`, `docs:`, `chore:`), com título conciso no imperativo e corpo explicando claramente o que mudou e por quê:
 
-5. **Commit suas mudanças**
-   ```bash
-   git add .
-   git commit -m 'Adiciona suporte para tamanho customizado de boot'
-   ```
+```text
+fix: strip foreign root options on conversion and harden mount checks
 
-   **Dicas para mensagens de commit:**
-   - Use verbos no imperativo ("Adiciona", "Corrige", "Atualiza")
-   - Seja específico e descritivo
-   - Limite a primeira linha a 50–72 caracteres
-   - Adicione detalhes no corpo se necessário
+- Remove rootflags and rootfstype from extraargs and extraboardargs when
+  converting a non-ext4 ROOTFS to ext4, keeping all other kernel parameters
+- Match whole-device bind mounts and subvolumes in list_loop_mounts
+- Bypass the blkid cache with -p when probing PTTYPE in read_source_layout
+```
 
-6. **Push para seu fork**
-   ```bash
-   git push origin feature/MinhaFeature
-   ```
+### Checklist antes de enviar o PR
 
-7. **Abra um Pull Request**
-   - Acesse seu fork no GitHub
-   - Clique em "Compare & pull request"
-   - Preencha a descrição detalhadamente:
-     - O que foi alterado?
-     - Por que foi alterado?
-     - Como testar?
-     - Issues relacionadas (se houver)
+- [ ] `bash -n armbian-amlogic-image-repacker.sh` e `shellcheck -S warning armbian-amlogic-image-repacker.sh` executados sem erros nem avisos
+- [ ] Nenhum arquivo `.img`, `.log`, `.bak` ou script auxiliar de teste local incluído no commit (`git status` limpo)
+- [ ] Testado com imagem Armbian real (incluindo verificação da imagem gerada e boot no dispositivo quando aplicável)
+- [ ] Docblocks atualizados nas funções criadas ou alteradas
+- [ ] Paridade PT-BR ↔ EN mantida caso a documentação tenha sido alterada
 
 ---
 
-## ✅ Boas Práticas
+## 5. Reportando Bugs e Usando o Discussions
 
-Ao contribuir com código, siga estas diretrizes:
-
-### Testes
-
-- ✅ Teste extensivamente antes de submeter
-- ✅ Valide o resultado com uma imagem Armbian real
-- ✅ Confirme que a imagem reempacotada boota corretamente no dispositivo
-- ✅ Teste cenários de erro (ex: cancelamento pelo usuário, dependências faltando, imagem inválida)
-- ✅ Verifique que o cleanup funciona corretamente em caso de falha (loop devices desanexados, partições desmontadas)
-
-### Commits
-
-- ✅ Mantenha commits atômicos (uma mudança lógica por commit)
-- ✅ Use mensagens descritivas
-- ✅ Evite commits com "WIP" ou "teste" no histórico final
-
-### Código
-
-- ✅ Siga o estilo de código existente (bash script)
-- ✅ Use nomes de variáveis em maiúsculas e descritivos
-- ✅ Adicione chamadas de log (`log_info`, `log_debug`, etc.) para operações relevantes
-- ✅ Use `dialog_assert_exit_status` após comandos críticos
-- ✅ Declare variáveis locais com `local` dentro de funções — e separe a declaração da atribuição quando capturar saída de comando:
-   ```bash
-   # Correto
-   local MINHA_VAR
-   MINHA_VAR=$(algum-comando)
-
-   # Evitar — local engole o exit code do comando
-   local MINHA_VAR=$(algum-comando)
-   ```
-- ✅ Adicione comentários para lógica complexa
-
-### Documentação
-
-- ✅ Atualize o README se adicionar ou alterar features
-- ✅ Atualize comentários no código quando necessário
-- ✅ Mantenha paridade entre versões PT-BR e EN
-
----
-
-## 📋 Checklist de Pull Request
-
-Antes de submeter, verifique:
-
-- [ ] Script testado com uma imagem Armbian real
-- [ ] Imagem reempacotada validada (boot funcional no dispositivo)
-- [ ] Documentação atualizada em PT-BR e EN (se aplicável)
-- [ ] Commits organizados e com mensagens descritivas
-- [ ] Nenhum arquivo temporário, de log ou imagem `.img` incluído no commit
-- [ ] Variáveis locais declaradas corretamente dentro de funções
-- [ ] Mensagens de erro claras e úteis ao usuário
-
----
-
-## 💡 Dúvidas?
-
-Se tiver dúvidas sobre como contribuir:
-
-1. Leia a documentação completa no [README.md](README.md)
-2. Consulte issues existentes no [GitHub Issues](https://github.com/projetotvbox/armbian-amlogic-image-repacker/issues)
-3. Abra uma discussão em [Discussions](https://github.com/projetotvbox/armbian-amlogic-image-repacker/discussions)
-
----
-
-## 🙏 Agradecimentos
-
-**🎉 Toda contribuição, por menor que seja, faz diferença!**
-
-Este projeto é mantido por voluntários e faz parte de uma iniciativa social do **IFSP Campus Salto**. Sua contribuição ajuda a:
-
-- ♻️ Reduzir lixo eletrônico
-- 🎓 Promover inclusão digital
-- 🔧 Ensinar tecnologia para estudantes
-- 🌍 Criar impacto social positivo
-
-**Obrigado por fazer parte dessa iniciativa!** ❤️
-
----
-
-## 📄 Código de Conduta
-
-Este projeto segue os princípios de respeito, colaboração e inclusão. Esperamos que todos os contribuidores:
-
-- Sejam respeitosos e construtivos
-- Aceitem críticas construtivas
-- Foquem no melhor para a comunidade
-- Demonstrem empatia com outros membros
-
----
-
-**Desenvolvido para o Projeto TVBox - Instituto Federal de São Paulo (IFSP), Campus Salto**
+- **Relatos de bug:** abra uma issue em **[GitHub Issues](https://github.com/pedrohrigolin/armbian-amlogic-image-repacker/issues)** informando:
+  1. Modelo do dispositivo / placa e SoC (ex.: `HTV H8` — Amlogic `S905X4`);
+  2. Imagem Armbian de origem (nome do arquivo, versão/kernel e layout de partições/filesystems);
+  3. Ambiente do PC host (distribuição Linux, kernel e se roda nativo, VM ou WSL2);
+  4. Log completo da sessão em `logs/armbian-repacker_YYYYMMDD_HHMMSS.log` e passos exatos para reproduzir.
+- **Dúvidas, sugestões e discussões técnicas:** utilize **[GitHub Discussions](https://github.com/pedrohrigolin/armbian-amlogic-image-repacker/discussions)**.
