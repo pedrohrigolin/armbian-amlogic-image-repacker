@@ -3,3 +3,4 @@ original-images/*
 repacked-images/*
 !repacked-images/.gitkeep
 logs/
+repacker-tests.sh
